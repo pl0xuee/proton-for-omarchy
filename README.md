@@ -110,6 +110,7 @@ Set these from the panel's Settings tab, or in the bar widget settings:
 - `autoRefreshServers`: refresh server loads in the background
 - `checkForUpdates`: check GitHub for a newer release twice a day (default on)
 - `connectionHistory`: keep a local history of your last 30 connections (default on; turning it off clears it)
+- `showSponsorLink`: show the small Sponsor link in the panel footer (default on)
 
 ## Privacy and security
 
@@ -134,5 +135,7 @@ scripts/verify.sh                 # unit tests, safety audit, qmllint, catalog s
 python3 scripts/extract_strings.py  # regenerate i18n/en.json from the English fallbacks in the QML
 python3 scripts/check_translations.py  # every catalog: known keys, same %1 placeholders, plural forms
 ```
+
+If the plugin is useful to you, you can support it on [GitHub Sponsors](https://github.com/sponsors/pl0xuee).
 
 License: GPL-3.0-or-later.

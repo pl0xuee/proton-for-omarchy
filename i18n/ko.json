@@ -268,5 +268,14 @@
   "upgrade.body": "VPN Plus로 업그레이드하면 모든 국가, Secure Core, P2P, 스트리밍 서버를 사용할 수 있습니다.",
   "upgrade.seePlans": "요금제 보기",
   "settings.version": "Proton for Omarchy %1",
-  "notify.startupFailed": "로그인 시 Proton VPN에 연결하지 못했습니다"
+  "notify.startupFailed": "로그인 시 Proton VPN에 연결하지 못했습니다",
+  "home.unprotectedTitle": "보호되지 않음",
+  "home.unprotectedDetail": "연결하면 IP 주소와 위치가 숨겨집니다.",
+  "footer.servers": "서버 %1개",
+  "footer.updatedNow": "방금 업데이트됨",
+  "footer.sponsor": "후원",
+  "footer.sponsorTip": "GitHub Sponsors에서 Proton for Omarchy 후원하기",
+  "settings.showSponsorLink": "하단에 후원 링크 표시",
+  "footer.updatedMinutes": "%1분 전에 업데이트됨",
+  "footer.updatedHours": "%1시간 전에 업데이트됨"
 }

@@ -25,12 +25,22 @@ QtObject {
   readonly property color urgent: Commons.Color.urgent
 
   readonly property string _toml: themeFile.text()
-  readonly property string _green: Model.parseThemeColor(_toml, "green") || Model.parseThemeColor(_toml, "color2")
-  readonly property string _yellow: Model.parseThemeColor(_toml, "yellow") || Model.parseThemeColor(_toml, "color3")
+  function _pick(keys) {
+    for (var i = 0; i < keys.length; i++) {
+      var c = Model.parseThemeColor(_toml, keys[i])
+      if (c !== "") return c
+    }
+    return ""
+  }
+  readonly property string _green: _pick(["green", "color2"])
+  readonly property string _yellow: _pick(["yellow", "color3"])
+  readonly property string _coral: _pick(["bright_red", "color9", "red", "color1"])
 
   readonly property color success: _green !== "" ? _green : accent
   readonly property color warning: _yellow !== "" ? _yellow : Util.alpha(urgent, 0.85)
   readonly property color danger: urgent
+  // Sponsor heart on hover: the theme's coral/red, else urgent.
+  readonly property color sponsor: _coral !== "" ? _coral : urgent
 
   function loadColor(load) {
     var level = Model.loadLevel(load)

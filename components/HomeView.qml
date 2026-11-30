@@ -424,6 +424,17 @@ Item {
         }
       }
 
+      // Disconnected: one-line status card, like the connected telemetry card.
+      StatusBanner {
+        visible: root.svc && root.svc.loggedIn && !root.connectedish && !root.bridgeProblem && !root.hasError
+        width: parent.width
+        theme: root.theme
+        tone: root.theme.warning
+        glyph: "\u{F099D}"
+        title: root.t("home.unprotectedTitle", "You're not protected")
+        detail: root.t("home.unprotectedDetail", "Connect to hide your IP address and location.")
+      }
+
       // ------------------------------------------------- primary actions
       Column {
         visible: root.svc && root.svc.loggedIn && !root.bridgeProblem
@@ -681,6 +692,7 @@ Item {
     }
   }
 
+  // Tinted status card: a round glyph badge, the message, then optional actions.
   component Banner: BorderSurface {
     id: banner
     property string text: ""
@@ -688,9 +700,9 @@ Item {
     property var actions: []
     readonly property color toneColor: tone === "danger" ? root.theme.danger
                                      : (tone === "info" ? Commons.Color.accent : root.theme.warning)
-    color: Util.alpha(toneColor, 0.12)
+    color: Util.alpha(toneColor, 0.08)
     radius: Style.cornerRadius
-    borderSpec: Border.flat(Util.alpha(toneColor, 0.45), 1)
+    borderSpec: Border.flat(Util.alpha(toneColor, 0.22), 1)
     implicitHeight: bannerCol.implicitHeight + Style.space(20)
 
     Column {
@@ -702,12 +714,19 @@ Item {
 
       RowLayout {
         width: parent.width
-        spacing: Style.space(8)
-        PlainText {
-          text: banner.tone === "danger" ? "󰀦" : (banner.tone === "info" ? "󰚰" : "󰋼")
-          color: banner.toneColor
-          font.pixelSize: Style.font.icon
-          Layout.alignment: Qt.AlignTop
+        spacing: Style.space(10)
+        Rectangle {
+          Layout.alignment: Qt.AlignVCenter
+          Layout.preferredWidth: Style.space(30)
+          Layout.preferredHeight: Style.space(30)
+          radius: width / 2
+          color: Util.alpha(banner.toneColor, 0.16)
+          PlainText {
+            anchors.centerIn: parent
+            text: banner.tone === "danger" ? "\u{F0026}" : (banner.tone === "info" ? "\u{F06B0}" : "\u{F02FC}")
+            color: banner.toneColor
+            font.pixelSize: Style.font.icon
+          }
         }
         PlainText {
           Layout.fillWidth: true
@@ -718,8 +737,10 @@ Item {
         }
       }
 
-      Row {
+      Flow {
         visible: banner.actions.length > 0
+        x: Style.space(40)
+        width: parent.width - x
         spacing: Style.space(8)
         Repeater {
           model: banner.actions
@@ -784,17 +805,27 @@ Item {
     property bool alert: false
     property string tooltip: ""
     foreground: root.theme.text
-    bordered: true
+    bordered: false
     hasCursor: cursorModel.has(cursorKey)
-    implicitHeight: pillCol.implicitHeight + Style.space(14)
+    implicitHeight: pillCol.implicitHeight + Style.space(18)
     radius: Style.cornerRadius
+
+    // Stat-card body under the cursor highlight.
+    Rectangle {
+      anchors.fill: parent
+      z: -1
+      radius: Style.cornerRadius
+      color: root.theme.cardFill
+      border.width: 1
+      border.color: root.theme.hairline
+    }
 
     Column {
       id: pillCol
       anchors.verticalCenter: parent.verticalCenter
       x: Style.space(10)
       width: pill.width - Style.space(20)
-      spacing: Style.space(2)
+      spacing: Style.space(4)
       PlainText {
         width: parent.width
         text: pill.label
@@ -815,7 +846,7 @@ Item {
           width: parent.width - Style.space(12)
           text: pill.value
           color: root.theme.text
-          font.pixelSize: Style.font.bodySmall
+          font.pixelSize: Style.font.body
           font.bold: pill.on
         }
       }

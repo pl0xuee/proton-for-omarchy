@@ -85,6 +85,7 @@ Panel {
   readonly property color barIconColor: svc && svc.connected ? connectedColor
                                        : (svc && svc.busy ? barForeground : Util.alpha(barForeground, 0.6))
   readonly property bool showCountry: !(settings && settings.showCountryCode === false)
+  readonly property bool showSponsor: !(settings && settings.showSponsorLink === false)
 
   function openConfirm(message, confirmText, action) {
     confirmMessage = message
@@ -421,7 +422,7 @@ Panel {
         Item {
           id: viewStack
           Layout.fillWidth: true
-          readonly property real viewMax: Style.space(600) - header.implicitHeight - Style.space(140)
+          readonly property real viewMax: Style.space(600) - header.implicitHeight - Style.space(140) - (footer.visible ? footer.implicitHeight + Style.space(10) : 0)
           implicitHeight: root.activeView ? root.activeView.implicitHeight : 0
           Layout.preferredHeight: implicitHeight
 
@@ -492,6 +493,82 @@ Panel {
             if (root.tabIndex === 1) return root.t("hints.servers", "/ search · l open · h back · f favorite · Enter connect")
             if (root.tabIndex === 0 && root.svc && root.svc.connected) return root.t("hints.homeConnected", "t disconnect · s switch to fastest · c copy IP · p port")
             return root.t("hints.default", "j/k move · Enter select · t connect · 1–4 tabs · Esc close")
+          }
+        }
+
+        // Footer: protection dot, server list freshness, sponsor -------------
+        RowLayout {
+          id: footer
+          Layout.fillWidth: true
+          visible: root.loggedIn
+          spacing: Style.space(8)
+
+          // Ticks the "updated X ago" age while the panel is open.
+          property real now: Date.now()
+          Timer {
+            interval: 30000
+            repeat: true
+            running: root.opened
+            triggeredOnStart: true
+            onTriggered: footer.now = Date.now()
+          }
+
+          // Green when protected, amber when not, red when something broke.
+          Rectangle {
+            visible: root.loggedIn
+            Layout.alignment: Qt.AlignVCenter
+            Layout.preferredWidth: Style.space(6)
+            Layout.preferredHeight: Style.space(6)
+            radius: width / 2
+            color: {
+              var s = root.svc
+              if (!s) return themePalette.faint
+              if (root.hasProblem) return themePalette.danger
+              if (s.connected) return themePalette.success
+              return s.busy ? themePalette.faint : themePalette.warning
+            }
+          }
+
+          PlainText {
+            Layout.fillWidth: true
+            visible: root.loggedIn
+            text: {
+              var s = root.svc
+              if (!s) return ""
+              var parts = []
+              if (s.serverCount > 0)
+                parts.push(root.t("footer.servers", "%1 servers").arg(Number(s.serverCount).toLocaleString(Qt.locale(Commons.I18n.formatLocale), "f", 0)))
+              if (s.serversUpdatedAt > 0) {
+                var mins = Math.floor(Math.max(0, footer.now - s.serversUpdatedAt) / 60000)
+                if (mins < 1) parts.push(root.t("footer.updatedNow", "updated just now"))
+                else if (mins < 60) parts.push(root.t("footer.updatedMinutes", "updated %1 min ago").arg(mins))
+                else parts.push(root.t("footer.updatedHours", "updated %1 h ago").arg(Math.floor(mins / 60)))
+              }
+              return parts.join(" · ")
+            }
+            color: themePalette.faint
+            font.pixelSize: Style.font.caption
+          }
+
+          PlainText {
+            id: sponsorLink
+            // Signed in only, so the Settings toggle to hide it is reachable.
+            visible: root.showSponsor
+            text: "\u{F02D1} " + root.t("footer.sponsor", "Sponsor")
+            color: sponsorMouse.containsMouse ? themePalette.sponsor : themePalette.dim
+            font.pixelSize: Style.font.caption
+            MouseArea {
+              id: sponsorMouse
+              anchors.fill: parent
+              anchors.margins: -Style.space(4)
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: Qt.openUrlExternally(Model.SPONSOR_URL)
+            }
+            PanelToolTip {
+              visible: sponsorMouse.containsMouse
+              text: root.t("footer.sponsorTip", "Support Proton for Omarchy on GitHub Sponsors")
+            }
           }
         }
       }

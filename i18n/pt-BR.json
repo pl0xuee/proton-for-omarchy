@@ -273,5 +273,14 @@
   "upgrade.body": "Faça upgrade para o VPN Plus e tenha todos os países e servidores Secure Core, P2P e de streaming.",
   "upgrade.seePlans": "Ver planos",
   "settings.version": "Proton for Omarchy %1",
-  "notify.startupFailed": "O Proton VPN não conseguiu conectar ao iniciar a sessão"
+  "notify.startupFailed": "O Proton VPN não conseguiu conectar ao iniciar a sessão",
+  "home.unprotectedTitle": "Você não está protegido",
+  "home.unprotectedDetail": "Conecte-se para ocultar seu endereço IP e sua localização.",
+  "footer.servers": "%1 servidores",
+  "footer.updatedNow": "atualizado agora",
+  "footer.sponsor": "Patrocinar",
+  "footer.sponsorTip": "Apoie o Proton for Omarchy no GitHub Sponsors",
+  "settings.showSponsorLink": "Mostrar o link de patrocínio no rodapé",
+  "footer.updatedMinutes": "atualizado há %1 min",
+  "footer.updatedHours": "atualizado há %1 h"
 }

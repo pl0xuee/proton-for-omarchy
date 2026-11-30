@@ -273,5 +273,14 @@
   "upgrade.body": "Uppgradera till VPN Plus för alla länder samt Secure Core-, P2P- och streamingservrar.",
   "upgrade.seePlans": "Se abonnemang",
   "settings.version": "Proton for Omarchy %1",
-  "notify.startupFailed": "Proton VPN kunde inte ansluta vid inloggning"
+  "notify.startupFailed": "Proton VPN kunde inte ansluta vid inloggning",
+  "home.unprotectedTitle": "Du är inte skyddad",
+  "home.unprotectedDetail": "Anslut för att dölja din IP-adress och plats.",
+  "footer.servers": "%1 servrar",
+  "footer.updatedNow": "uppdaterad nyss",
+  "footer.sponsor": "Sponsra",
+  "footer.sponsorTip": "Stöd Proton for Omarchy via GitHub Sponsors",
+  "settings.showSponsorLink": "Visa sponsorlänken i sidfoten",
+  "footer.updatedMinutes": "uppdaterad för %1 min sedan",
+  "footer.updatedHours": "uppdaterad för %1 tim sedan"
 }

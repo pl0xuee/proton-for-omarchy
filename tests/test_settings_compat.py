@@ -42,6 +42,14 @@ class FakeConnector:
         return []
 
 
+def _from_dict(data, tier=2):
+    """Settings.from_dict takes user_tier on 5.x but not on 6.x."""
+    try:
+        return Settings.from_dict(data, tier)
+    except TypeError:
+        return Settings.from_dict(data)
+
+
 class FakeApi:
     user_tier = 2
 
@@ -53,7 +61,7 @@ class FakeApi:
         return True
 
     async def load_settings(self):
-        s = Settings.from_dict(self.data)
+        s = _from_dict(self.data, self.user_tier)
         if hasattr(s, "set_defaults"):
             s.set_defaults(self.user_tier, False)
         return s
@@ -97,7 +105,7 @@ class SettingsCompatTests(unittest.TestCase):
         self.assertEqual(saved["splitTunneling"]["include"]["ips"], ["192.168.0.0/16"])
         self.assertEqual(saved["splitTunneling"]["exclude"]["apps"], ["/usr/bin/foo"])  # other mode kept
         # It must also survive the library's own round trip to disk.
-        again = Settings.from_dict(self.client.api.saved.to_dict())
+        again = _from_dict(self.client.api.saved.to_dict())
         self.assertEqual(self.client._settings_dict(again)["splitTunneling"], saved["splitTunneling"])
 
     def test_custom_dns_write(self):
@@ -107,7 +115,7 @@ class SettingsCompatTests(unittest.TestCase):
         dns = self.client._settings_dict(self.client.api.saved)["customDns"]
         self.assertEqual(dns, {"enabled": True, "ips": [{"ip": "1.1.1.1", "enabled": True},
                                                          {"ip": "2606:4700::1111", "enabled": False}]})
-        again = Settings.from_dict(self.client.api.saved.to_dict())
+        again = _from_dict(self.client.api.saved.to_dict())
         self.assertEqual(self.client._settings_dict(again)["customDns"], dns)
 
     def test_recommended_keeps_rules_but_switches_them_off(self):

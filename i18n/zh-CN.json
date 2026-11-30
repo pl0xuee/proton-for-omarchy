@@ -268,5 +268,14 @@
   "upgrade.body": "升级到 VPN Plus，即可使用所有国家/地区、Secure Core、P2P 和流媒体服务器。",
   "upgrade.seePlans": "查看套餐",
   "settings.version": "Proton for Omarchy %1",
-  "notify.startupFailed": "登录时 Proton VPN 无法连接"
+  "notify.startupFailed": "登录时 Proton VPN 无法连接",
+  "home.unprotectedTitle": "未受保护",
+  "home.unprotectedDetail": "连接后可隐藏你的 IP 地址和位置。",
+  "footer.servers": "%1 台服务器",
+  "footer.updatedNow": "刚刚更新",
+  "footer.sponsor": "赞助",
+  "footer.sponsorTip": "在 GitHub Sponsors 上支持 Proton for Omarchy",
+  "settings.showSponsorLink": "在底部显示赞助链接",
+  "footer.updatedMinutes": "%1 分钟前更新",
+  "footer.updatedHours": "%1 小时前更新"
 }

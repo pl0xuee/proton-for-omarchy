@@ -200,7 +200,7 @@ Item {
       ["protocol"], ["start:0", "start:1", "start:2"], ["vpn_accelerator"], ["moderate_nat"], ["port_forwarding"], ["ipv6"],
       ["split"], ["dns"],
       ["pref:showCountryCode"], ["tint:0", "tint:1", "tint:2"],
-      ["pref:showNotifications"], ["pref:bandwidthPolling"], ["pref:autoRefreshServers"], ["pref:checkForUpdates"], ["pref:connectionHistory"],
+      ["pref:showNotifications"], ["pref:bandwidthPolling"], ["pref:autoRefreshServers"], ["pref:checkForUpdates"], ["pref:connectionHistory"], ["pref:showSponsorLink"],
       ["anonymous_crash_reports"], ["telemetry"], ["recommended"]
     ]
   }
@@ -544,6 +544,11 @@ Item {
           key: "connectionHistory"
           title: root.t("settings.connectionHistory", "Keep connection history")
           subtitle: root.t("settings.connectionHistoryHelp", "Last 30 connections, on this computer only. Turning it off clears it")
+          fallback: true
+        }
+        PrefRow {
+          key: "showSponsorLink"
+          title: root.t("settings.showSponsorLink", "Show the Sponsor link in the footer")
           fallback: true
         }
         ToggleRow {

@@ -3,6 +3,9 @@
 // Pure helpers shared by Service.qml, Panel.qml and components. No QML
 // imports so tests/test_model.mjs can exercise them under node.
 
+// Opened by the footer Sponsor link; the only URL the panel opens on its own.
+var SPONSOR_URL = "https://github.com/sponsors/pl0xuee"
+
 var CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
 
 // Bounded plain text with markup neutralized. Used for anything that can

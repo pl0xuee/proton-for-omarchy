@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "pl0xuee.proton-for-omarchy",
   "name": "Proton for Omarchy",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "author": "pl0xuee",
   "license": "GPL-3.0-or-later",
   "homepage": "https://github.com/pl0xuee/proton-for-omarchy",
@@ -30,7 +30,8 @@
       "autoRefreshServers": true,
       "connectOnStartup": "off",
       "checkForUpdates": true,
-      "connectionHistory": true
+      "connectionHistory": true,
+      "showSponsorLink": true
     },
     "schema": [
       {
@@ -89,6 +90,12 @@
         "key": "autoRefreshServers",
         "type": "boolean",
         "label": "Automatically refresh server loads in the background",
+        "defaultValue": true
+      },
+      {
+        "key": "showSponsorLink",
+        "type": "boolean",
+        "label": "Show the GitHub Sponsors link in the panel footer",
         "defaultValue": true
       }
     ]

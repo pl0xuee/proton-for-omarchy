@@ -54,6 +54,31 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertTrue(os.path.exists(self.path))
         self.assertFalse(os.path.exists(self.path + ".corrupt"))
 
+    def test_unreadable_file_never_overwritten(self):
+        os.makedirs(os.path.dirname(self.path))
+        saved = {"favorites": [{"label": "CH", "target": {"targetType": "country", "country": "CH"}}],
+                 "history": [{"server": "CH#1", "start": 1700000000, "end": 1700000100}]}
+        with open(self.path, "w") as fh:
+            json.dump(saved, fh)
+        from unittest import mock
+        real_open = open
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            store = ProfileStore(self.path)
+        self.assertTrue(store.unreadable)
+        # Still unreadable: automatic writes are skipped, user writes fail, the file is untouched.
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+            store.add_recent("Germany", {"targetType": "country", "country": "DE"})
+            with self.assertRaises(ProtocolError):
+                store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
+        with real_open(self.path) as fh:
+            self.assertEqual(json.load(fh), saved)
+        # Readable again: the next change starts from what was on disk.
+        store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
+        again = ProfileStore(self.path)
+        self.assertEqual([f["key"] for f in again.favorites], ["country:CH", "country:DE"])
+        self.assertEqual(len(again.history), 1)
+
     def test_invalid_entries_dropped(self):
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, "w") as fh:

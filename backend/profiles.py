@@ -88,11 +88,16 @@ class ProfileStore:
         self.favorites: list[dict] = []
         self.recents: list[dict] = []
         self.dismissed_update = ""
+        self.history: list[dict] = []
+        # True while the state file exists but could not be read: writing then
+        # would replace the user's saved favorites and history with empty lists.
+        self.unreadable = False
         self.load()
 
     # --- persistence -------------------------------------------------------
 
     def load(self) -> None:
+        self.unreadable = False
         try:
             info = os.stat(self.path)
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STATE_BYTES:
@@ -109,7 +114,9 @@ class ProfileStore:
                 pass
             raw = {}
         except OSError:
-            # Unreadable right now (permissions, I/O): leave the file alone.
+            # Unreadable right now (permissions, I/O): leave the file alone and
+            # refuse to write over it until a later read succeeds.
+            self.unreadable = True
             raw = {}
         if not isinstance(raw, dict):
             raw = {}
@@ -175,6 +182,12 @@ class ProfileStore:
                 break
         return out
 
+    def _refresh(self) -> None:
+        """Retry a failed load before changing anything, so a write never starts
+        from the empty lists that stood in for an unreadable file."""
+        if self.unreadable:
+            self.load()
+
     def save(self) -> None:
         try:
             self._write()
@@ -193,6 +206,8 @@ class ProfileStore:
             raise
 
     def _write(self) -> None:
+        if self.unreadable:
+            raise OSError("state file could not be read; not overwriting it")
         directory = os.path.dirname(self.path)
         os.makedirs(directory, mode=0o700, exist_ok=True)
         payload = json.dumps({"version": STATE_VERSION, "favorites": self.favorites,
@@ -224,6 +239,7 @@ class ProfileStore:
         return any(f["key"] == key for f in self.favorites)
 
     def toggle_favorite(self, label: str, target_params: dict, detail: str = "") -> bool:
+        self._refresh()
         target = connect_target(target_params)
         target.pop("avoidCurrent", None)  # a one-off switch hint, never part of a saved target
         if target["targetType"] == "profile":
@@ -243,6 +259,7 @@ class ProfileStore:
     def save_profile(self, profile: dict, describe=None) -> dict:
         """Save a named profile. `describe(target)` gives the "what it connects to"
         line shown under the name, so it stays right after a rename."""
+        self._refresh()
         if not isinstance(profile, dict):
             raise ProtocolError("bad_param", "profile must be an object")
         target = connect_target(profile.get("target") or {})
@@ -273,6 +290,7 @@ class ProfileStore:
         return entry
 
     def delete_profile(self, profile_id: str) -> bool:
+        self._refresh()
         kept = [f for f in self.favorites if f["id"] != profile_id]
         if len(kept) == len(self.favorites):
             return False
@@ -280,6 +298,7 @@ class ProfileStore:
         return True
 
     def dismiss_update(self, version: str) -> None:
+        self._refresh()
         if not _VERSION_RE.match(version):
             raise ProtocolError("bad_param", "Invalid version")
         previous = self.dismissed_update
@@ -291,6 +310,7 @@ class ProfileStore:
             raise
 
     def add_history(self, session: dict) -> None:
+        self._refresh()
         entry = self._history_entry(session)
         if entry is None:
             return
@@ -302,6 +322,7 @@ class ProfileStore:
             self.history = previous
 
     def clear_history(self) -> None:
+        self._refresh()
         previous = self.history
         self.history = []
         try:
@@ -317,6 +338,7 @@ class ProfileStore:
         return None
 
     def add_recent(self, label: str, target: dict, detail: str = "") -> None:
+        self._refresh()
         if target.get("targetType") in ("profile", "fastest", "random"):
             return
         key = target_key(target)

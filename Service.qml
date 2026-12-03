@@ -369,12 +369,22 @@ Item {
   // True while connect-at-login is still trying: its failures retry quietly
   // instead of raising a critical notification.
   property bool _startupConnecting: false
-  onStartupConnectChanged: { if (startupConnect === "off") _cancelStartupConnect(); else _maybeStartupConnect() }
+  // Bumped on every cancel: replies and retries from an older run check it and
+  // stop, so nothing queued before the cancel can still connect.
+  property int _startupGen: 0
+  onStartupConnectChanged: {
+    if (startupConnect !== "off") { _maybeStartupConnect(); return }
+    // Switched off while connect-at-login is still waiting or connecting: stop that connect too.
+    var inFlight = _startupConnecting
+    _cancelStartupConnect()
+    if (inFlight) cancelConnect()
+  }
   onLoggedInChanged: { if (!loggedIn) _cancelStartupConnect(); else _maybeStartupConnect() }
 
   // Any explicit user action (connect, disconnect, cancel, sign out, option off)
   // ends connect-at-login: a pending quiet retry must never override it.
   function _cancelStartupConnect() {
+    _startupGen++
     startupRetry.stop()
     _startupConnecting = false
   }
@@ -385,7 +395,9 @@ Item {
     // Turning the option on mid-session must not connect right away; it applies
     // from the next login. Five minutes covers a slow keyring unlock at login.
     if (Date.now() - _startedAtMs > 300000) return
+    var gen = _startupGen
     request("claim_boot_autoconnect", {}, function(ok, data) {
+      if (gen !== _startupGen || startupConnect === "off") return  // cancelled while asking
       if (!ok) { _startupChecked = false; return }  // bridge not answering yet: try again on the next snapshot
       if (!data || !data.claimed) return
       if (realState !== "disconnected" && realState !== "error") return  // already connected, e.g. by Proton itself
@@ -393,14 +405,18 @@ Item {
     }, 10000)
   }
 
-  function _startupConnectNow() {
-    if (!loggedIn || (realState !== "disconnected" && realState !== "error")) { _startupConnecting = false; return }
+  function _startupConnectNow(gen) {
+    if (gen !== undefined && gen !== _startupGen) return  // a queued retry from before a cancel
+    if (startupConnect === "off" || !loggedIn || (realState !== "disconnected" && realState !== "error")) { _startupConnecting = false; return }
     _startupAttempts++
     var last = startupConnect === "last" && recents.length > 0 && !_startupUseFastest ? recents[0] : null
     var target = last ? last.target : { targetType: "fastest" }
     var label = last ? last.label : strings.t("home.fastest", "Fastest server")
     _startupConnecting = true
+    var gen = _startupGen
     connectTarget(target, label, function(ok, error) {
+      // Cancelled meanwhile (user action, option off, sign-out): never retry.
+      if (gen !== _startupGen) return false
       // Only errors from the startup request itself are quiet, not ones in the gaps between retries.
       _startupConnecting = false
       if (ok) return false
@@ -409,7 +425,7 @@ Item {
       // The last-used server is gone or full: protect the user on the fastest one instead.
       if (last && /^(not_found|no_server|maintenance|upgrade_required)$/.test(code) && _startupAttempts < 4) {
         _startupUseFastest = true
-        Qt.callLater(_startupConnectNow)
+        Qt.callLater(_startupConnectNow, gen)
         return true
       }
       var fatal = /^(upgrade_required|not_found|no_server|maintenance|not_logged_in|cancelled)$/.test(code)

@@ -12,8 +12,8 @@ straight into the API call and the local references are dropped.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -398,6 +398,7 @@ class _SharedProtections:
         self._started = False
         self._start_undo: list[Callable[[], None]] | None = None
         self.on_kept: Callable[[], None] | None = None  # told when a tear-down left protections on
+        self._own: list = []  # connections this process's connector brought up
 
     def _other_client_check(self, state, applying: bool = False,
                             ended_elsewhere: bool = False) -> Callable[[], bool] | None:
@@ -431,15 +432,29 @@ class _SharedProtections:
         connection_id = _connection_id(connection)
         if connection_id:
             return connection_id != _read_owned_id()
-        return not _own_empty_record(self._record())
+        return not self._own_empty(self._record())
 
-    @staticmethod
-    def _mark_own(state, connection) -> None:
+    def adopt(self, connection) -> None:
+        """A connection this process's connector brought up (it starts in
+        Connecting, which only the plugin's own connect or server switch
+        reaches), or one found at the start that the plugin's marker names."""
+        if connection is not None and connection is not self.foreign \
+                and not any(c is connection for c in self._own):
+            self._own.append(connection)
+            del self._own[:-8]
+
+    def brought_up(self, connection) -> bool:
+        return connection is not None and connection is not self.foreign \
+            and any(c is connection for c in self._own)
+
+    def _mark_own(self, state, connection) -> None:
         """A connection the plugin's connector brought up is the plugin's own,
         marked as such as soon as it has an id (connecting, connected, or failed
         with Proton's record of it saved), even when the connect that asked for it
-        was cancelled meanwhile: it is never taken for another client's."""
-        if connection is None or int(getattr(state, "type", -1)) not in (1, 2, 4):
+        was cancelled meanwhile: it is never taken for another client's. Only a
+        connection bound to the plugin's own connect is marked, never one it
+        follows (another client's, whose updates run no step to stand down)."""
+        if not self.brought_up(connection) or int(getattr(state, "type", -1)) not in (1, 2, 4):
             return
         connection_id = _connection_id(connection)
         if connection_id and connection_id != _read_owned_id():
@@ -468,7 +483,7 @@ class _SharedProtections:
             # Complete, but naming no connection: a connect that failed before
             # Proton set it up saves that. The plugin's own is noted as such;
             # another client's, or one whose writer cannot be told, keeps them.
-            return not _own_empty_record(record) and _this_boot(record[2])
+            return not self._own_empty(record) and _this_boot(record[2])
         if record[1] == _read_owned_id():
             return False
         # A record from before this boot names no connection of this boot: the
@@ -517,6 +532,10 @@ class _SharedProtections:
         if record[0] == "partial" and record[1] is not None and time.time_ns() - record[1] > RECORD_STALE_NS:
             return ("absent",)
         return record
+
+    def _own_empty(self, record: tuple) -> bool:
+        path = getattr(self._persistence, "_connection_file_path", None) if self._persistence is not None else None
+        return _own_empty_record(record, path)
 
     def _entry(self, connection) -> dict | None:
         return next((e for e in self._snapshots if e["connection"] is connection), None)
@@ -604,7 +623,7 @@ class _SharedProtections:
                 record = raw
                 if record[0] == "valid":
                     if not record[1]:  # naming no connection: not this one's write
-                        return not _own_empty_record(record)
+                        return not self._own_empty(record)
                     return record[1] not in (connection_id, _read_owned_id())
                 if record[0] == "absent":
                     # A record that named a connection has gone (or broke): a client
@@ -636,12 +655,12 @@ class _SharedProtections:
         record = self._record()
         if removed and record == ("absent",):
             entry["record"], entry["removed"] = record, True
-        elif not removed and record[0] == "valid" \
-                and record[1] in (self._id_of(connection, entry), _connection_id(connection)):
-            # Its own write, with the id Proton had then ("" once it cleared it).
+        elif not removed and record[0] == "valid" and (
+                (record[1] and record[1] in (self._id_of(connection, entry), _connection_id(connection)))
+                or self._own_empty(record)):
+            # Its own write: naming this connection, or naming none and bound to
+            # exactly that write (_bind_own_write). Any other is left unresolved.
             entry["record"], entry["removed"] = record, False
-            if not record[1] and record[2] is not None:
-                _note_own_empty_record(record[2])
 
     def _another_client_involved(self) -> bool:
         if self.taking_over:  # the user's own Kill Switch change: theirs to make
@@ -672,6 +691,17 @@ class _SharedProtections:
                     if name in ("add_persistence", "remove_persistence"):
                         step = self._rebasing(step, guard, connection, name == "remove_persistence")
                     _shadow(connection, name, step, undo)
+            persistence = getattr(connection, "_connection_persistence", None)
+            save = getattr(persistence, "save", None) if persistence is not None else None
+            if callable(save):
+                def bound_save(params, _save=save, _persistence=persistence):
+                    result = _save(params)
+                    try:
+                        _bind_own_write(getattr(_persistence, "_connection_file_path", None), params)
+                    except Exception:  # noqa: BLE001 - left unclaimed
+                        log.warning("could not note the plugin's own connection record")
+                    return result
+                _shadow(persistence, "save", bound_save, undo)
         return guard
 
     def _rebasing(self, step, guard: _StepGuard, connection, removed: bool):
@@ -701,7 +731,11 @@ class _SharedProtections:
                 protections._started = True
                 if connection is not None and protections._found_not_own(connection):
                     protections.foreign = connection
+                else:
+                    protections.adopt(connection)  # the marker names it: the plugin's own
             previous, protections._last_type = protections._last_type, int(getattr(state, "type", -1))
+            if protections._last_type == 1:
+                protections.adopt(connection)
             # Connecting or connected straight to disconnected, with no Disconnecting
             # in between (the plugin's own disconnect, a server switch, a cancel go
             # through it): ended by something else.
@@ -1103,18 +1137,52 @@ def _read_owned_id() -> str:
     return value if isinstance(value, str) and 0 < len(value) <= 64 else ""
 
 
-def _own_empty_record(record: tuple) -> bool:
-    """Whether a complete record naming no connection is the one the plugin's
-    own failed connect saved (noted by when it was written)."""
+def _read_record_file(path: str) -> tuple | None:
+    """The record file's bytes, written at (ns) and size, read with nothing
+    rewriting it meanwhile; None if it cannot be read like that."""
+    try:
+        before = os.stat(path)
+        with open(path, "rb") as fh:
+            data = fh.read(RECORD_MAX_BYTES + 1)
+        after = os.stat(path)
+    except OSError:
+        return None
+    if (before.st_mtime_ns, before.st_size, before.st_ino) != (after.st_mtime_ns, after.st_size, after.st_ino) \
+            or len(data) != after.st_size:
+        return None
+    return data, after.st_mtime_ns, after.st_size
+
+
+def _own_empty_record(record: tuple, path) -> bool:
+    """Whether a complete record naming no connection is exactly the one the
+    plugin's own write saved (a connect of its own that failed before Proton set
+    it up): the same bytes, written at the same moment, as noted right after
+    that write. Any other ownerless record's writer is unknown."""
+    if record[0] != "valid" or record[1] or record[2] is None or not isinstance(path, str):
+        return False
     written = _read_marker().get("empty")
-    return record[0] == "valid" and not record[1] and record[2] is not None \
-        and isinstance(written, int) and written == record[2]
+    if not isinstance(written, dict):
+        return False
+    current = _read_record_file(path)
+    if current is None:
+        return False
+    data, mtime, size = current
+    return mtime == record[2] == written.get("at") and size == written.get("size") \
+        and hashlib.sha256(data).hexdigest() == written.get("sha256")
 
 
-def _note_own_empty_record(written_ns: int) -> None:
-    """Note (best effort) that the record naming no connection, written then, is
-    the plugin's own (a connect of its own that failed before Proton set it up)."""
-    data = {"empty": int(written_ns)}
+def _bind_own_write(path, params) -> None:
+    """Right after the plugin's own record write (Proton's save, in its worker
+    thread): a record naming no connection is noted as the plugin's only if the
+    file still holds exactly what that write put there."""
+    named = getattr(params, "connection_id", None)
+    if not isinstance(path, str) or (isinstance(named, str) and named):
+        return  # one naming a connection is bound by its id
+    expected = json.dumps(params.to_dict()).encode("utf-8")
+    current = _read_record_file(path)
+    if current is None or current[0] != expected:
+        return  # rewritten meanwhile (another client's), or unreadable: not claimed
+    data = {"empty": {"at": current[1], "size": current[2], "sha256": hashlib.sha256(expected).hexdigest()}}
     owned = _read_owned_id()
     if owned:
         data["id"] = owned
@@ -2654,7 +2722,11 @@ class ProtonClient:
         """Whether the tunnel that is up was started by this plugin (this login
         session). Proton's connector also picks up a tunnel the official app
         started, from the connection record they share."""
-        current = _connection_id(self.connector.current_connection) if self.connector else ""
+        connection = self.connector.current_connection if self.connector else None
+        protections = getattr(self, "protections", None)
+        if protections is not None and protections.is_foreign(connection):
+            return False  # followed, never brought up here
+        current = _connection_id(connection)
         return bool(current) and current == _read_owned_id()
 
     def _own_connection_failed(self) -> bool:

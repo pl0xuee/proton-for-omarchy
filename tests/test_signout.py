@@ -736,6 +736,7 @@ class SignOutTests(unittest.TestCase):
         from unittest import mock
         log = []
         record_file = os.path.join(self.record_dir, "connection_persistence.json")
+        record_dir = self.record_dir
         after_remove = []
         after_add = []
 
@@ -765,6 +766,8 @@ class SignOutTests(unittest.TestCase):
             def __init__(self):
                 self.initial_state = states.Connected(states.StateContext(
                     event=events.Initialized(events.EventContext(connection=self)), connection=self))
+                from proton.vpn.connection.persistence import ConnectionPersistence
+                self._connection_persistence = ConnectionPersistence(record_dir)  # each its own, as Proton's
 
             def register(self, callback):
                 pass
@@ -779,8 +782,10 @@ class SignOutTests(unittest.TestCase):
 
             async def add_persistence(self):
                 log.append("record written")
-                with open(record_file, "w") as fh:  # as Proton's: the connection's id
-                    json.dump({"connection_id": self._unique_id}, fh)
+                # As Proton's: the connection's id, saved in a worker thread.
+                params = SimpleNamespace(connection_id=self._unique_id,
+                                         to_dict=lambda: {"connection_id": self._unique_id})
+                await asyncio.get_running_loop().run_in_executor(None, self._connection_persistence.save, params)
                 for hook in after_add:
                     hook()
 
@@ -1238,6 +1243,68 @@ class SignOutTests(unittest.TestCase):
         restarted = self.real_connector()
         self.assertIn("kill switch off", restarted.log)
 
+    def test_an_ownerless_record_written_by_another_client_after_the_plugins_is_not_claimed(self):
+        # The plugin's connect fails before Proton set it up, and its record naming
+        # no connection is saved; another client's failed connect saves its own
+        # ownerless record before the plugin resumes (in the save itself, or
+        # just after it). Neither is the plugin's to claim: its clean-up and a
+        # later start leave that client's kill switch on.
+        from proton.vpn.connection.persistence import ConnectionPersistence
+        theirs = {"connection_id": None, "server": {"server_name": "SE#9"}}
+
+        def another_write():
+            with open(os.path.join(self.record_dir, "connection_persistence.json"), "w") as fh:
+                json.dump(theirs, fh)
+        for when in ("during the save", "after the save"):
+            with self.subTest(when=when):
+                real = self.real_connector()
+                connection = real.Connection()
+                note_owned(connection._unique_id)
+                real.protections.note(connection)
+                connection._unique_id = None  # Proton removed the profile
+                if when == "during the save":
+                    class Racing(ConnectionPersistence):
+                        def save(self, params):
+                            super().save(params)
+                            another_write()
+                    connection._connection_persistence = Racing(self.record_dir)
+                else:
+                    real.after_add.append(another_write)
+                error = real.states.Error(real.states.StateContext(
+                    event=real.events.TunnelSetupFailed(real.events.EventContext(connection=connection)),
+                    connection=connection))
+                real.run(real.connector._update_state(error))
+                open(os.path.join(self.sys_net, "pvpnksintrf0"), "w").close()
+                self.assertTrue(real.protections.left_by_other_client())
+                real.log.clear()
+                real.run(real.connector.disconnect())
+                self.assertEqual(real.log, [])
+                self.assertNotIn("kill switch off", self.real_connector().log)  # after a restart
+                real.after_add.clear()
+                for name in os.listdir(self.sys_net):
+                    os.unlink(os.path.join(self.sys_net, name))
+
+    def test_an_ownerless_record_is_claimed_only_while_it_is_exactly_the_plugins_write(self):
+        real = self.real_connector()
+        connection = real.Connection()
+        connection._unique_id = None
+        real.run(connection.add_persistence())  # outside a guarded step: nothing noted
+        record = real.protections._record()
+        self.assertFalse(real.protections._own_empty(record))
+        real.protections.note(connection)
+        error = real.states.Error(real.states.StateContext(
+            event=real.events.Timeout(real.events.EventContext(connection=connection)), connection=connection))
+        real.run(real.connector._update_state(error))
+        record = real.protections._record()
+        self.assertTrue(real.protections._own_empty(record))
+        # Rewritten in place with other bytes, its time kept (a coarse clock): no longer the plugin's.
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        stat_before = os.stat(path)
+        with open(path, "w") as fh:
+            fh.write('{"connection_id" :null}')  # the same size as the plugin's, other bytes
+        os.utime(path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+        self.assertFalse(real.protections._own_empty(real.protections._record()))
+
     def test_a_connection_on_record_without_a_valid_id_is_not_taken_for_the_plugins(self):
         real = self.real_connector()
         connection = SimpleNamespace(_unique_id=None)
@@ -1511,12 +1578,24 @@ class SignOutTests(unittest.TestCase):
         # retried by the panel: never mistaken for another client's.
         from unittest import mock
         connection = SimpleNamespace(_unique_id="bbbbbbbb-0000-0000-0000-000000000000")
+        protections = proton_client._SharedProtections()
+        protections.adopt(connection)  # brought up by the plugin's own connect
         for state_type, marked in ((1, True), (2, True), (4, True), (0, False), (3, False)):
             with self.subTest(state=state_type):
                 written = []
                 with mock.patch.object(proton_client, "_write_owned_id", written.append):
-                    proton_client._SharedProtections._mark_own(SimpleNamespace(type=state_type), connection)
+                    protections._mark_own(SimpleNamespace(type=state_type), connection)
                 self.assertEqual(written, [connection._unique_id] if marked else [])
+        # One it follows, or never brought up, is never marked.
+        for other, foreign in ((SimpleNamespace(_unique_id="cccccccc-0000-0000-0000-000000000000"), True),
+                               (SimpleNamespace(_unique_id="dddddddd-0000-0000-0000-000000000000"), False)):
+            if foreign:
+                protections.foreign = other
+                protections.adopt(other)
+            written = []
+            with mock.patch.object(proton_client, "_write_owned_id", written.append):
+                protections._mark_own(SimpleNamespace(type=2), other)
+            self.assertEqual(written, [])
 
     def test_only_the_users_kill_switch_change_clears_a_kill_switch_left_on(self):
         real = self.real_connector()
@@ -1634,12 +1713,42 @@ class SignOutTests(unittest.TestCase):
         real = self.real_connector()
         written = []
         connection = real.Connection()
-        with mock.patch.object(proton_client, "_write_owned_id", written.append):
+        connection._unique_id = None  # Proton sets it up while connecting
+
+        async def connecting_tasks(_self):
+            return None
+        with mock.patch.object(proton_client, "_write_owned_id", written.append), \
+                mock.patch.object(real.states.Connecting, "run_tasks", connecting_tasks):
+            real.run(real.connector._update_state(real.states.Connecting(real.states.StateContext(
+                event=real.events.Up(real.events.EventContext(connection=connection)),
+                connection=connection))))  # the plugin's connect: Connecting first
+            self.assertEqual(written, [])
+            connection._unique_id = real.Connection._unique_id
             real.run(real.connector._update_state(real.states.Connected(real.states.StateContext(
                 event=real.events.Connected(real.events.EventContext(connection=connection)),
                 connection=connection))))
         self.assertEqual(written, [real.Connection._unique_id])
         self.assertFalse(real.protections.is_foreign(connection))
+
+    def test_following_another_clients_connection_never_marks_it_the_plugins(self):
+        # The app's WireGuard connection, found on record: its local agent reports
+        # Connected again (a port forwarding update, say). Proton runs no step for
+        # that, so nothing stands down, and the connection stays the app's.
+        from unittest import mock
+        real = self.real_connector(on_record=True)
+        connection = real.connector.current_connection
+        self.assertTrue(real.protections.is_foreign(connection))
+        written = []
+        with mock.patch.object(proton_client, "_write_owned_id", written.append):
+            real.run(real.connector._on_connection_event(
+                real.events.Connected(real.events.EventContext(connection=connection))))
+        self.assertEqual(written, [])
+        self.assertFalse(real.protections.brought_up(connection))
+        # Even with a marker naming it (one written by an older version), signing
+        # out never takes it for the plugin's own.
+        self.client.connector, self.client.protections = real.connector, real.protections
+        with mock.patch.object(proton_client, "_read_owned_id", lambda: connection._unique_id):
+            self.assertFalse(self.client._owns_current_connection())
 
     def test_connect_at_login_never_replaces_another_clients_failed_connection(self):
         protections = self.client.protections = proton_client._SharedProtections()

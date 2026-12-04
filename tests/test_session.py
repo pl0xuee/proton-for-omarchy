@@ -45,6 +45,31 @@ class SessionTests(unittest.TestCase):
         self.client._finish_session()
         self.assertEqual(self.store.history, [])
 
+    def test_history_off_clears_entries_another_bridge_saved(self):
+        other = ProfileStore(self.store.path)  # this store's memory has no history
+        other.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+        self.assertEqual(self.store.history, [])
+        self.client.set_history_enabled(False)
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+
+    def test_failed_history_deletion_is_reported_and_retried(self):
+        from unittest import mock
+        self.client._start_session({"name": "CH#12", "country": "CH"}, None)
+        self.client._finish_session()
+        with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
+            with self.assertRaises(ProtocolError) as ctx:
+                self.client.set_history_enabled(False)
+            self.assertEqual(ctx.exception.code, "history_clear_failed")
+            self.assertFalse(self.client.history_enabled)  # logging stays off
+            self.assertTrue(self.store.snapshot()["historyClearPending"])
+            self.client.retry_history_clear()  # still failing: stays pending, no crash
+            self.assertTrue(self.store.history_clear_pending)
+        self.assertEqual(len(ProfileStore(self.store.path).history), 1)
+        asyncio.run(self.client.snapshot())  # opening the panel retries
+        self.assertFalse(self.store.history_clear_pending)
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+        self.assertFalse(self.events[-1][1]["historyClearPending"] if self.events[-1][0] == "profiles" else False)
+
     def test_session_marker_round_trip(self):
         import proton_client
         old = os.environ.get("XDG_RUNTIME_DIR")

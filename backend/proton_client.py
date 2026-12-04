@@ -694,6 +694,7 @@ class ProtonClient:
             self._session_task.cancel()
             self._session_task = None
         if not session or not self.history_enabled:
+            self.retry_history_clear()
             return
         session["end"] = int(time.time())
         try:
@@ -703,10 +704,30 @@ class ProtonClient:
             log.warning("could not store history: %s", _error_text(exc))
 
     def set_history_enabled(self, enabled: bool) -> None:
+        # Logging stops first; deleting what is saved follows and is retried until
+        # it succeeds (retry_history_clear), never silently dropped.
         self.history_enabled = enabled
-        if not enabled and self.profiles.history:
-            self.profiles.clear_history()
+        self.profiles.history_clear_pending = not enabled
+        if enabled:
             self.emit("profiles", self.profiles.snapshot())
+            return
+        try:
+            self.profiles.clear_history()
+        except ProtocolError as exc:
+            raise ProtocolError("history_clear_failed",
+                                "Could not delete the connection history yet. It will be retried.") from exc
+        finally:
+            self.emit("profiles", self.profiles.snapshot())
+
+    def retry_history_clear(self) -> None:
+        """Finish a history deletion that failed earlier; best effort, logged."""
+        if self.history_enabled or not self.profiles.history_clear_pending:
+            return
+        try:
+            self.profiles.clear_history()
+        except ProtocolError as exc:
+            log.warning("connection history still not deleted: %s", exc.message)
+        self.emit("profiles", self.profiles.snapshot())
 
     # --------------------------------------------------------------- latency
 
@@ -1386,6 +1407,7 @@ class ProtonClient:
         return out
 
     async def snapshot(self) -> dict:
+        self.retry_history_clear()  # each panel open retries a deletion that failed
         auth = self._account()
         settings = None
         if self.available and auth["loggedIn"]:

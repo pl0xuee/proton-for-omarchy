@@ -120,6 +120,9 @@ class ProfileStore:
         self.recents: list[dict] = []
         self.dismissed_update = ""
         self.history: list[dict] = []
+        # History was turned off but deleting it has not succeeded yet (lock or
+        # write failure): shown in the panel and retried until it does.
+        self.history_clear_pending = False
         # True while the state file exists but could not be read: writing then
         # would replace the user's saved favorites and history with empty lists.
         self.unreadable = False
@@ -339,7 +342,7 @@ class ProfileStore:
 
     def snapshot(self) -> dict:
         return {"favorites": list(self.favorites), "recents": list(self.recents),
-                "history": list(self.history)}
+                "history": list(self.history), "historyClearPending": self.history_clear_pending}
 
     def is_favorite(self, key: str) -> bool:
         return any(f["key"] == key for f in self.favorites)
@@ -429,6 +432,10 @@ class ProfileStore:
 
     @_mutation
     def clear_history(self) -> None:
+        # Runs on a fresh locked read, so entries another bridge saved are cleared too.
+        if not self.history:
+            self.history_clear_pending = False
+            return
         previous = self.history
         self.history = []
         try:
@@ -436,6 +443,7 @@ class ProfileStore:
         except ProtocolError:
             self.history = previous
             raise
+        self.history_clear_pending = False
 
     def find(self, profile_id: str) -> dict | None:
         for item in self.favorites + self.recents:

@@ -545,7 +545,9 @@ Item {
         PrefRow {
           key: "connectionHistory"
           title: root.t("settings.connectionHistory", "Keep connection history")
-          subtitle: root.t("settings.connectionHistoryHelp", "Last 30 connections, on this computer only. Turning it off clears it")
+          subtitle: root.svc && root.svc.historyClearPending
+                    ? root.t("settings.historyClearPending", "Saved history could not be deleted yet. It is retried each time you open the panel")
+                    : root.t("settings.connectionHistoryHelp", "Last 30 connections, on this computer only. Turning it off clears it")
           fallback: true
         }
         PrefRow {

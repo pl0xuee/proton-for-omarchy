@@ -175,6 +175,7 @@
   "settings.connection": "Verbinding",
   "settings.connectionHistory": "Verbindingsgeschiedenis bewaren",
   "settings.connectionHistoryHelp": "Laatste 30 verbindingen, alleen op deze computer. Uitzetten wist ze",
+  "settings.historyClearPending": "De opgeslagen geschiedenis kon nog niet worden verwijderd. Dit wordt opnieuw geprobeerd telkens als je het paneel opent",
   "settings.crashReports": "Anonieme crashrapporten",
   "settings.customDns": "Eigen DNS",
   "settings.disconnect": "Verbreken",

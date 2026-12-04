@@ -175,6 +175,7 @@
   "settings.connection": "Forbindelse",
   "settings.connectionHistory": "Gem forbindelseshistorik",
   "settings.connectionHistoryHelp": "Seneste 30 forbindelser, kun på denne computer. Slås den fra, ryddes den",
+  "settings.historyClearPending": "Den gemte historik kunne ikke slettes endnu. Det prøves igen, hver gang du åbner panelet",
   "settings.crashReports": "Anonyme nedbrudsrapporter",
   "settings.customDns": "Brugerdefineret DNS",
   "settings.disconnect": "Afbryd",

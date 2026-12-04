@@ -175,6 +175,7 @@
   "settings.connection": "Verbindung",
   "settings.connectionHistory": "Verbindungsverlauf speichern",
   "settings.connectionHistoryHelp": "Letzte 30 Verbindungen, nur auf diesem Computer. Beim Ausschalten wird er gelöscht",
+  "settings.historyClearPending": "Der gespeicherte Verlauf konnte noch nicht gelöscht werden. Es wird bei jedem Öffnen des Panels erneut versucht",
   "settings.crashReports": "Anonyme Absturzberichte",
   "settings.customDns": "Eigener DNS",
   "settings.disconnect": "Trennen",

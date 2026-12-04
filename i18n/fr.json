@@ -178,6 +178,7 @@
   "settings.connection": "Connexion",
   "settings.connectionHistory": "Conserver l’historique des connexions",
   "settings.connectionHistoryHelp": "30 dernières connexions, sur cet ordinateur uniquement. La désactivation l’efface",
+  "settings.historyClearPending": "L'historique enregistré n'a pas encore pu être supprimé. Nouvel essai à chaque ouverture du panneau",
   "settings.crashReports": "Rapports de plantage anonymes",
   "settings.customDns": "DNS personnalisé",
   "settings.disconnect": "Se déconnecter",

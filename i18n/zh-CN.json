@@ -172,6 +172,7 @@
   "settings.connection": "连接",
   "settings.connectionHistory": "保留连接历史记录",
   "settings.connectionHistoryHelp": "最近 30 次连接，仅限此电脑。关闭后会清除",
+  "settings.historyClearPending": "尚未能删除已保存的历史记录。每次打开面板时都会重试",
   "settings.crashReports": "匿名崩溃报告",
   "settings.customDns": "自定义 DNS",
   "settings.disconnect": "断开",

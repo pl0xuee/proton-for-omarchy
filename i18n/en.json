@@ -184,6 +184,7 @@
   "settings.connection": "Connection",
   "settings.connectionHistory": "Keep connection history",
   "settings.connectionHistoryHelp": "Last 30 connections, on this computer only. Turning it off clears it",
+  "settings.historyClearPending": "Saved history could not be deleted yet. It is retried each time you open the panel",
   "settings.crashReports": "Anonymous crash reports",
   "settings.customDns": "Custom DNS",
   "settings.disconnect": "Disconnect",

@@ -181,6 +181,7 @@
   "settings.connection": "Połączenie",
   "settings.connectionHistory": "Zapisuj historię połączeń",
   "settings.connectionHistoryHelp": "Ostatnie 30 połączeń, tylko na tym komputerze. Wyłączenie ją czyści",
+  "settings.historyClearPending": "Nie udało się jeszcze usunąć zapisanej historii. Ponowna próba nastąpi przy każdym otwarciu panelu",
   "settings.crashReports": "Anonimowe raporty o awariach",
   "settings.customDns": "Własny DNS",
   "settings.disconnect": "Rozłącz",

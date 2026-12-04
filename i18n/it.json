@@ -175,6 +175,7 @@
   "settings.connection": "Connessione",
   "settings.connectionHistory": "Conserva cronologia connessioni",
   "settings.connectionHistoryHelp": "Ultime 30 connessioni, solo su questo computer. Disattivandola viene cancellata",
+  "settings.historyClearPending": "Non è stato ancora possibile eliminare la cronologia salvata. Si riprova ogni volta che apri il pannello",
   "settings.crashReports": "Report di crash anonimi",
   "settings.customDns": "DNS personalizzato",
   "settings.disconnect": "Disconnetti",

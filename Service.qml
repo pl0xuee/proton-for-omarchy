@@ -50,6 +50,7 @@ Item {
   property var favorites: []
   property var recents: []
   property var history: []
+  property bool historyClearPending: false  // history turned off, deletion not done yet
   // What the live connection was asked for ({target, label, detail}); saved as a profile.
   property var currentTarget: null
   property var countries: []
@@ -233,7 +234,7 @@ Item {
     crashCount = 0
     if (!wasReady && panelOpenWanted) request("set_panel_open", { open: true })
     if (!wasReady && !autoRefreshWanted) request("set_auto_refresh", { enabled: false })
-    if (!wasReady && !historyWanted) request("set_history", { enabled: false })
+    if (!wasReady && !historyWanted) _syncHistory()
     deps = s.deps || deps
     auth = s.auth || auth
     if (s.state) _applyState(s.state)
@@ -278,6 +279,7 @@ Item {
     favorites = p.favorites || []
     recents = p.recents || []
     history = p.history || []
+    historyClearPending = p.historyClearPending === true
   }
 
   function _applyServers(s) {
@@ -541,7 +543,11 @@ Item {
   }
 
   readonly property bool historyWanted: setting("connectionHistory", true) !== false
-  onHistoryWantedChanged: if (bridgeReady) request("set_history", { enabled: historyWanted })
+  onHistoryWantedChanged: if (bridgeReady) _syncHistory()
+  // A failed deletion is reported, and stays visible in Settings until a retry succeeds.
+  function _syncHistory() {
+    request("set_history", { enabled: historyWanted }, function(ok, data, error) { if (!ok) _actionFailed(error) })
+  }
 
   function clearHistory() {
     request("clear_history", {}, function(ok, data, error) { if (!ok) _actionFailed(error) })

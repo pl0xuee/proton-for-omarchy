@@ -175,6 +175,7 @@
   "settings.connection": "Anslutning",
   "settings.connectionHistory": "Spara anslutningshistorik",
   "settings.connectionHistoryHelp": "Senaste 30 anslutningarna, bara på den här datorn. Att stänga av rensar den",
+  "settings.historyClearPending": "Den sparade historiken kunde inte raderas än. Det görs ett nytt försök varje gång du öppnar panelen",
   "settings.crashReports": "Anonyma kraschrapporter",
   "settings.customDns": "Egen DNS",
   "settings.disconnect": "Koppla från",

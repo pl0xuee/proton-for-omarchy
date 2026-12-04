@@ -175,6 +175,7 @@
   "settings.connection": "Conexão",
   "settings.connectionHistory": "Manter histórico de conexões",
   "settings.connectionHistoryHelp": "Últimas 30 conexões, só neste computador. Desligar apaga o histórico",
+  "settings.historyClearPending": "Ainda não foi possível excluir o histórico salvo. Uma nova tentativa é feita sempre que você abre o painel",
   "settings.crashReports": "Relatórios de falha anônimos",
   "settings.customDns": "DNS personalizado",
   "settings.disconnect": "Desconectar",

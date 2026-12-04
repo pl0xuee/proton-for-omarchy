@@ -172,6 +172,7 @@
   "settings.connection": "接続",
   "settings.connectionHistory": "接続履歴を保存",
   "settings.connectionHistoryHelp": "直近 30 件、このコンピューターのみ。オフにすると消去されます",
+  "settings.historyClearPending": "保存された履歴をまだ削除できていません。パネルを開くたびに再試行します",
   "settings.crashReports": "匿名のクラッシュレポート",
   "settings.customDns": "カスタム DNS",
   "settings.disconnect": "切断",

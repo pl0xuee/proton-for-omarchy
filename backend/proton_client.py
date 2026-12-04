@@ -208,6 +208,32 @@ def _another_client_active() -> bool:
     return _tunnel_device_up() or _other_client_running()
 
 
+# The dummy interfaces Proton's kill switch and IPv6 leak protection bring up
+# (its NetworkManager and WireGuard kill switches alike), routed and permanent
+# variants included: while one is there, that protection is in place.
+PROTECTION_DEVICE_PREFIXES = ("pvpnksintrf", "pvpnrouteintrf", "ipv6leakintrf")
+
+
+def _boot_time() -> float | None:
+    """When this boot began (the kernel's btime), or None if unknown."""
+    try:
+        with open(os.path.join(PROC, "stat"), encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _protections_in_place() -> bool:
+    try:
+        names = os.listdir(SYS_NET)
+    except OSError:
+        return False
+    return any(name.startswith(PROTECTION_DEVICE_PREFIXES) for name in names)
+
+
 def _stand_down_error(guard: "_LoginTunnelGuard | None" = None) -> ProtocolError:
     if _tunnel_device_up():
         return ProtocolError("already_connected", "A VPN connection is already up")
@@ -301,7 +327,10 @@ class _SharedProtections:
       steps (the start, the tear-down when it ends, settings, certificates)
       touches it, whether or not that client still runs. Only the user
       disconnecting or replacing it from the panel tears it down, and then only
-      when that client is not running to do so itself.
+      when that client is not running to do so itself. If it drops, Proton's
+      record of it stays, and while its kill switch or IPv6 protection is in
+      place, steps with no connection of the plugin's own leave them alone,
+      after a shell restart too (left_by_other_client).
     - A setting saved, or a certificate refreshed, while the plugin has no
       connection of its own up (or follows another client's): Proton applies it
       to the kill switch, split tunneling and the current connection, which are
@@ -314,17 +343,26 @@ class _SharedProtections:
         self.foreign = None  # the other client's connection, found on record at the start
         self.releasing = None  # ... once the user disconnected or replaced it from the panel
         self.held = False  # a setting or certificate step was left undone for another client
+        self._persistence = None  # Proton's connection record, shared by every client
+        self.taking_over = False  # the user changes the Kill Switch from the panel
+        self._last_type: int | None = None
         self._started = False
         self._start_undo: list[Callable[[], None]] | None = None
 
-    def _other_client_check(self, state, applying: bool = False) -> Callable[[], bool] | None:
+    def _other_client_check(self, state, applying: bool = False,
+                            ended_elsewhere: bool = False) -> Callable[[], bool] | None:
         """What tells that another client is involved in a step for this state,
         or None for a step on the plugin's own connection (its own tear-down
         included), which is left to Proton."""
         context = getattr(state, "context", None)
         connection = getattr(context, "connection", None)
+        if ended_elsewhere and connection is not None and connection is not self.foreign:
+            # The plugin's own connection ended without a disconnect of its own:
+            # another client replacing it (a CLI connect, say) has its kill switch
+            # on by now, so Proton's tear-down is left to that client while it runs.
+            return _other_client_running
         if connection is None or (applying and int(getattr(state, "type", -1)) == 0):
-            return _another_client_active  # no connection of the plugin's own is up
+            return self._another_client_involved  # no connection of the plugin's own is up
         if connection is self.foreign:
             if self.releasing is connection:
                 # The user disconnects or replaces it from the panel: Proton's
@@ -339,9 +377,10 @@ class _SharedProtections:
     @staticmethod
     def _mark_own(state, connection) -> None:
         """A connection the plugin's connector brought up is the plugin's own,
-        marked as such even when the connect that asked for it was cancelled
-        meanwhile: after a shell restart it is never taken for another client's."""
-        if connection is None or int(getattr(state, "type", -1)) != 2:
+        marked as such as soon as it has an id (connecting, connected, or failed
+        with Proton's record of it saved), even when the connect that asked for it
+        was cancelled meanwhile: it is never taken for another client's."""
+        if connection is None or int(getattr(state, "type", -1)) not in (1, 2, 4):
             return
         connection_id = _connection_id(connection)
         if connection_id and connection_id != _read_owned_id():
@@ -349,6 +388,38 @@ class _SharedProtections:
 
     def is_foreign(self, connection) -> bool:
         return connection is not None and connection is self.foreign
+
+    def left_by_other_client(self) -> bool:
+        """Another client's connection ended without its own clean-up (it dropped
+        while the plugin left it alone, or that client was stopped), and its kill
+        switch or IPv6 leak protection is still in place. Proton's connection
+        record, which only a clean-up removes, still names that connection, and
+        it outlives a shell restart, which the plugin's memory of it does not."""
+        if self._persistence is None or not _protections_in_place():
+            return False
+        try:
+            record = self._persistence.load()
+        except Exception:  # noqa: BLE001 - unreadable: whose it is cannot be told, so it stays
+            return True
+        connection_id = getattr(record, "connection_id", None) if record is not None else None
+        if not (isinstance(connection_id, str) and connection_id and connection_id != _read_owned_id()):
+            return False
+        # A record from before this boot names no connection of this boot: the
+        # plugin's own, say, from a shutdown while connected, whose marker went
+        # with the boot. A permanent kill switch that came back is the setting's.
+        boot = _boot_time()
+        path = getattr(self._persistence, "_connection_file_path", None)
+        if boot is not None and isinstance(path, str):
+            try:
+                return os.stat(path).st_mtime >= boot
+            except OSError:
+                pass
+        return True
+
+    def _another_client_involved(self) -> bool:
+        if self.taking_over:  # the user's own Kill Switch change: theirs to make
+            return _another_client_active()
+        return _another_client_active() or self.left_by_other_client()
 
     def release_foreign(self, connection) -> None:
         """The user disconnects or replaces the connection from the panel. It
@@ -375,6 +446,7 @@ class _SharedProtections:
 
     def install(self, connector) -> None:
         protections = self
+        self._persistence = getattr(connector, "_connection_persistence", None)
         update = connector._update_state
 
         async def update_state(state, *args, **kwargs):
@@ -385,7 +457,12 @@ class _SharedProtections:
                 protections._started = True
                 if connection is not None and _connection_id(connection) != _read_owned_id():
                     protections.foreign = connection
-            check = protections._other_client_check(state)
+            previous, protections._last_type = protections._last_type, int(getattr(state, "type", -1))
+            # Connecting or connected straight to disconnected, with no Disconnecting
+            # in between (the plugin's own disconnect, a server switch, a cancel go
+            # through it): ended by something else.
+            ended_elsewhere = previous in (1, 2) and protections._last_type == 0
+            check = protections._other_client_check(state, ended_elsewhere=ended_elsewhere)
             if check is None or context is None:
                 result = await update(state, *args, **kwargs)
                 protections._mark_own(state, connection)
@@ -1757,6 +1834,11 @@ class ProtonClient:
             # Another client's connection that has not ended (one that failed, say,
             # its kill switch still on): never replaced by an automatic connect.
             raise _stand_down_error()
+        if protections is not None and protections.left_by_other_client():
+            # Its connection dropped, its kill switch still on: replacing it is the
+            # user's call, so they are told traffic stays blocked until they do.
+            raise ProtocolError("other_client_blocking",
+                                "Another Proton VPN client's kill switch is still on")
         if _other_client_running():
             # It may be connecting, with the shared kill switch on before its tunnel
             # appears; connecting to it is left to that client.
@@ -2022,10 +2104,17 @@ class ProtonClient:
 
         if protections is not None:
             protections.take_held()  # only what this save leaves undone
+            # Changing the Kill Switch here is the user's own call on a kill switch
+            # another client left on (the way out with no server reachable), as
+            # long as that client is not running: unrelated settings leave it.
+            protections.taking_over = key == "killswitch"
         try:
             await self.api.save_settings(settings)
         except Exception as exc:  # noqa: BLE001
             raise ProtocolError("save_failed", _error_text(exc)) from exc
+        finally:
+            if protections is not None:
+                protections.taking_over = False
         # Saved, but with another client active, not applied to the kill switch or
         # split tunneling it may be using: the panel says so, and it applies from
         # the plugin's next connection.

@@ -1,6 +1,7 @@
 """Signing out of the plugin ends only the plugin's own session."""
 import asyncio
 import inspect
+import json
 import shutil
 import os
 import sys
@@ -251,6 +252,8 @@ class SignOutTests(unittest.TestCase):
         self.settings = os.path.join(self.tmp.name, "settings.json")
         with open(self.settings, "w") as fh:
             fh.write('{"killswitch": 1}')
+        self.record_dir = os.path.join(self.tmp.name, "record")  # Proton's connection record
+        os.makedirs(self.record_dir)
         self.client = ProtonClient(lambda t, d: None, ProfileStore(os.path.join(self.tmp.name, "state.json")))
         self.persistence = FakePersistence(self.settings)
         self.connector = FakeConnector()
@@ -738,6 +741,9 @@ class SignOutTests(unittest.TestCase):
             def unregister(self, callback):
                 pass
 
+            async def stop(self):
+                log.append("tunnel stopped")
+
             async def add_persistence(self):
                 log.append("record written")
 
@@ -779,10 +785,14 @@ class SignOutTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+        from proton.vpn.connection.persistence import ConnectionPersistence
+        record = ConnectionPersistence(self.record_dir)
+
         class Api:
             async def get_vpn_connector(self):
                 connector = VPNConnector(session, None, usage_reporting=None, registry=None,
-                                         kill_switch=KillSwitch(), split_tunneling=Split())
+                                         kill_switch=KillSwitch(), split_tunneling=Split(),
+                                         connection_persistence=record)
                 await connector.initialize_state()
                 return connector
 
@@ -825,6 +835,145 @@ class SignOutTests(unittest.TestCase):
         self.assertTrue(real.protections.take_held())
         real.disconnected_elsewhere()  # the tunnel drops: its kill switch stays on
         self.assertEqual(real.log, [])
+
+    def left_behind(self, connection_id="11111111-2222-3333-4444-555555555555", device="pvpnksintrf0"):
+        """Another client's connection ended without its clean-up: Proton's record
+        of it is still there, and so is its kill switch."""
+        with open(os.path.join(self.record_dir, "connection_persistence.json"), "w") as fh:
+            json.dump({"connection_id": connection_id, "backend": "networkmanager", "protocol": "wireguard",
+                       "server": {"server_ip": "203.0.113.1", "openvpn_ports": {"udp": [], "tcp": []},
+                                  "wireguard_ports": {"udp": [51820], "tcp": []}, "domain": "x.example",
+                                  "x25519pk": "", "server_id": "", "server_name": "CH#1",
+                                  "has_ipv6_support": False, "label": ""}}, fh)
+        if device:
+            open(os.path.join(self.sys_net, device), "w").close()
+
+    def test_a_restart_after_another_clients_tunnel_dropped_leaves_its_kill_switch_on(self):
+        # The CLI exited, its tunnel dropped (kill switch left on), then the shell
+        # restarted: Proton finds no live connection, so it would reset everything.
+        for device in ("pvpnksintrf0", "pvpnrouteintrf1", "ipv6leakintrf0"):
+            with self.subTest(device=device):
+                self.left_behind(device=device)
+                self.assertEqual(self.real_connector().log, [])
+                os.unlink(os.path.join(self.sys_net, device))
+        # Its protections gone (it tidied up, or a reboot), the reset is Proton's own again.
+        self.assertIn("kill switch off", self.real_connector().log)
+        # A record of the plugin's own connection is never taken for another client's.
+        self.left_behind()
+        self.assertIn("kill switch off", self.real_connector(owned=True).log)
+
+    def test_a_save_after_another_clients_tunnel_dropped_leaves_its_kill_switch_on(self):
+        real = self.real_connector(on_record=True)
+        real.disconnected_elsewhere()  # the tunnel drops: Proton's record of it stays
+        self.left_behind()
+        self.assertEqual(int(real.connector.current_state.type), 0)
+        real.run(real.connector.apply_settings(real.settings()))
+        real.run(real.connector.update_credentials())
+        self.assertEqual(real.log, [])
+        self.assertTrue(real.protections.take_held())  # the panel says it applies next connection
+        # The plugin's next connection is its own: the user connecting replaces it.
+        os.unlink(os.path.join(self.record_dir, "connection_persistence.json"))
+        real.run(real.connector.apply_settings(real.settings()))
+        self.assertIn("kill switch off", real.log)
+
+    def test_a_record_from_before_this_boot_is_nobodys_now(self):
+        # Shut down while connected with a permanent kill switch: the record stays,
+        # the plugin's marker went with the boot, and the kill switch comes back.
+        self.left_behind(device="pvpnksintrf1")
+        record = os.path.join(self.record_dir, "connection_persistence.json")
+        os.utime(record, (1000, 1000))
+        with open(os.path.join(self.proc, "stat"), "w") as fh:
+            fh.write("cpu  1 2 3\nbtime 2000\nprocesses 5\n")
+        self.assertIn("kill switch off", self.real_connector().log)  # Proton's own start
+        self.client.protections = proton_client._SharedProtections()
+        from proton.vpn.connection.persistence import ConnectionPersistence
+        self.client.protections._persistence = ConnectionPersistence(self.record_dir)
+        self.connector.is_connection_active = False
+        self.client._require_no_tunnel()  # connect at login goes ahead
+        os.utime(record, (3000, 3000))  # written this boot: another client's
+        self.assertTrue(self.client.protections.left_by_other_client())
+
+    def test_the_plugins_connection_is_its_own_from_the_moment_it_has_an_id(self):
+        # A connect at login that fails (Error, kill switch on, record saved) is
+        # retried by the panel: never mistaken for another client's.
+        from unittest import mock
+        connection = SimpleNamespace(_unique_id="bbbbbbbb-0000-0000-0000-000000000000")
+        for state_type, marked in ((1, True), (2, True), (4, True), (0, False), (3, False)):
+            with self.subTest(state=state_type):
+                written = []
+                with mock.patch.object(proton_client, "_write_owned_id", written.append):
+                    proton_client._SharedProtections._mark_own(SimpleNamespace(type=state_type), connection)
+                self.assertEqual(written, [connection._unique_id] if marked else [])
+
+    def test_only_the_users_kill_switch_change_clears_a_kill_switch_left_on(self):
+        real = self.real_connector()
+        self.left_behind()
+        real.log.clear()
+        real.run(real.connector.apply_settings(real.settings()))  # an unrelated setting
+        self.assertEqual(real.log, [])
+        real.protections.taking_over = True  # the Kill Switch changed from the panel
+        real.run(real.connector.apply_settings(real.settings()))
+        self.assertIn("kill switch off", real.log)
+        real.log.clear()
+        self.app_starts()  # ... but never while that client runs
+        real.run(real.connector.apply_settings(real.settings()))
+        self.assertEqual(real.log, [])
+        source = inspect.getsource(ProtonClient.set_setting)
+        self.assertIn('protections.taking_over = key == "killswitch"', source)
+        self.assertIn("protections.taking_over = False", source)
+
+    def test_whose_record_it_is_decides_only_with_protections_in_place(self):
+        protections = proton_client._SharedProtections()
+
+        class Record:
+            def __init__(self, result):
+                self.result = result
+
+            def load(self):
+                if isinstance(self.result, Exception):
+                    raise self.result
+                return self.result
+        theirs = SimpleNamespace(connection_id="aaaaaaaa-0000-0000-0000-000000000000")
+        protections._persistence = Record(theirs)
+        self.assertFalse(protections.left_by_other_client())  # no kill switch left behind
+        open(os.path.join(self.sys_net, "pvpnksintrf1"), "w").close()
+        self.assertTrue(protections.left_by_other_client())
+        for result, expected in ((None, False), (SimpleNamespace(connection_id=""), False),
+                                 (OSError("unreadable"), True)):
+            with self.subTest(result=result):
+                protections._persistence = Record(result)
+                self.assertEqual(protections.left_by_other_client(), expected)
+
+    def test_connect_at_login_stands_down_for_another_clients_kill_switch_left_on(self):
+        protections = self.client.protections = proton_client._SharedProtections()
+        protections._persistence = SimpleNamespace(
+            load=lambda: SimpleNamespace(connection_id="aaaaaaaa-0000-0000-0000-000000000000"))
+        self.connector.is_connection_active = False
+        self.client._require_no_tunnel()  # nothing left on: connecting is fine
+        open(os.path.join(self.sys_net, "pvpnksintrf0"), "w").close()
+        with self.assertRaises(ProtocolError) as caught:
+            self.client._require_no_tunnel()
+        self.assertEqual(caught.exception.code, "other_client_blocking")  # the user is told
+
+    def test_the_library_still_keeps_the_record_and_protection_devices_as_guarded(self):
+        try:
+            from proton.vpn.core.vpnconnector import VPNConnector
+            from proton.vpn.connection.vpnconnection import VPNConnection
+            from proton.vpn.backend.networkmanager.killswitch.default import killswitch_connection_handler as nm
+            from proton.vpn.backend.networkmanager.killswitch.wireguard import killswitch_connection_handler as wg
+        except Exception:  # noqa: BLE001
+            self.skipTest("Proton VPN library not installed")
+        self.assertIn("self._connection_persistence = connection_persistence",
+                      inspect.getsource(VPNConnector.__init__))
+        self.assertIn("connection_id=self._unique_id", inspect.getsource(VPNConnection.add_persistence))
+        names = inspect.getsource(nm) + inspect.getsource(wg)
+        for prefix in proton_client.PROTECTION_DEVICE_PREFIXES:
+            self.assertIn(prefix, names)
+        import re
+        found = set(re.findall(r"\w*intrf", names))
+        self.assertTrue(found)
+        for name in found:  # no protection device with a name the guard does not know
+            self.assertTrue(name.startswith(proton_client.PROTECTION_DEVICE_PREFIXES), name)
 
     def test_disconnecting_another_clients_tunnel_from_the_panel_tidies_up_only_without_it(self):
         for client in ("gone", "running"):
@@ -918,9 +1067,29 @@ class SignOutTests(unittest.TestCase):
         real = self.real_connector(on_record=True, owned=True)
         self.app_starts()
         real.log.clear()
-        real.disconnected_elsewhere()
+        real.run(real.connector.disconnect())  # the panel's disconnect: Disconnecting first
+        self.assertEqual(int(real.connector.current_state.type), 3)
+        real.disconnected_elsewhere()  # the tunnel is down
         self.assertIn("kill switch off", real.log)
         self.assertIn("record removed", real.log)
+
+    def test_another_client_replacing_the_plugins_tunnel_keeps_its_kill_switch(self):
+        # `protonvpn connect` takes the plugin's tunnel down and turns its own kill
+        # switch on: the plugin's connection just ends, and its tear-down waits.
+        for client in ("running", "gone"):
+            with self.subTest(client=client):
+                real = self.real_connector(on_record=True, owned=True)
+                if client == "running":
+                    self.app_starts()
+                real.log.clear()
+                real.disconnected_elsewhere()
+                if client == "running":
+                    self.assertEqual(real.log, [])
+                else:  # nothing else there: the plugin's own tear-down, as before
+                    self.assertIn("kill switch off", real.log)
+                    self.assertIn("record removed", real.log)
+                shutil.rmtree(self.proc)
+                os.makedirs(self.proc)
 
     def test_settings_and_certificates_leave_another_clients_protections_alone(self):
         real = self.real_connector()

@@ -876,6 +876,60 @@ class SignOutTests(unittest.TestCase):
         real.run(real.connector.apply_settings(real.settings()))
         self.assertIn("kill switch off", real.log)
 
+    def test_a_tear_down_stands_down_once_another_connection_is_on_record(self):
+        # `protonvpn connect` replaced the plugin's tunnel and has already exited
+        # when Proton's Disconnected for the plugin's connection arrives: the record,
+        # kill switch and split tunneling are the CLI's connection's now.
+        theirs = "aaaaaaaa-0000-0000-0000-000000000000"
+        record = os.path.join(self.record_dir, "connection_persistence.json")
+        real = self.real_connector(on_record=True, owned=True)
+        self.left_behind(connection_id=theirs, device=None)  # written after it appeared
+        real.log.clear()
+        real.disconnected_elsewhere()
+        self.assertEqual(real.log, [])
+        # The panel's own disconnect, overtaken the same way.
+        os.unlink(record)
+        real = self.real_connector(on_record=True, owned=True)
+        real.log.clear()
+        real.run(real.connector.disconnect())
+        self.left_behind(connection_id=theirs, device=None)
+        real.disconnected_elsewhere()
+        self.assertEqual([e for e in real.log if e != "tunnel stopped"], [])
+        # Another client's tunnel the user disconnected from the panel, likewise.
+        os.unlink(record)
+        real = self.real_connector(on_record=True)
+        real.protections.release_foreign(real.connector.current_connection)
+        self.left_behind(connection_id=theirs, device=None)
+        real.disconnected_elsewhere()
+        self.assertEqual(real.log, [])
+
+    def test_a_record_that_was_already_there_never_stops_a_tear_down(self):
+        # Shut down while connected: the old record stays. A connect that then fails
+        # or is cancelled still turns its kill switch off.
+        self.left_behind(connection_id="aaaaaaaa-0000-0000-0000-000000000000", device=None)
+        real = self.real_connector(on_record=True, owned=True)
+        real.disconnected_elsewhere()
+        self.assertIn("record removed", real.log)
+        self.assertIn("kill switch off", real.log)
+
+    def test_the_plugins_failed_connection_overtaken_by_another_leaves_it_alone(self):
+        # The plugin's connection failed (Error: kill switch on, its record saved);
+        # then the CLI connected and exited. Proton's Error has no way out on its
+        # own, so the plugin stays there: settings, certificates and a late Error
+        # step must not reach the CLI's connection.
+        real = self.real_connector(on_record=True, owned=True)
+        connection = real.connector.current_connection
+        error = real.states.Error(real.states.StateContext(
+            event=real.events.Timeout(real.events.EventContext(connection=connection)), connection=connection))
+        real.run(real.connector._update_state(error))
+        self.assertIn("record written", real.log)
+        self.left_behind(connection_id="aaaaaaaa-0000-0000-0000-000000000000", device=None)
+        real.log.clear()
+        real.run(real.connector.apply_settings(real.settings(kill_switch=1)))
+        real.run(real.connector.update_credentials())
+        real.run(real.connector._update_state(error))  # another Error for it, late
+        self.assertEqual(real.log, [])
+
     def test_a_record_from_before_this_boot_is_nobodys_now(self):
         # Shut down while connected with a permanent kill switch: the record stays,
         # the plugin's marker went with the boot, and the kill switch comes back.

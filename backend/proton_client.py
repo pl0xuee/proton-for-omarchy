@@ -346,6 +346,7 @@ class _SharedProtections:
         self._persistence = None  # Proton's connection record, shared by every client
         self.taking_over = False  # the user changes the Kill Switch from the panel
         self._last_type: int | None = None
+        self._snapshots: list[tuple[object, tuple | None]] = []  # (connection, record when it appeared)
         self._started = False
         self._start_undo: list[Callable[[], None]] | None = None
 
@@ -416,6 +417,47 @@ class _SharedProtections:
                 pass
         return True
 
+    def _record(self) -> tuple | None:
+        """Proton's record as (connection id, when written), or None."""
+        if self._persistence is None:
+            return None
+        try:
+            record = self._persistence.load()
+            current = getattr(record, "connection_id", None) if record is not None else None
+            if not (isinstance(current, str) and current):
+                return None
+            path = getattr(self._persistence, "_connection_file_path", None)
+            return current, (os.stat(path).st_mtime_ns if isinstance(path, str) else None)
+        except Exception:  # noqa: BLE001 - no evidence of another connection
+            return None
+
+    def note(self, connection) -> None:
+        """The record as it was when this connection first appeared."""
+        if connection is None or any(seen is connection for seen, _ in self._snapshots):
+            return
+        self._snapshots.append((connection, self._record()))
+        del self._snapshots[:-8]  # the current connection and a few before it
+
+    def superseded(self, connection) -> bool:
+        """Since this connection appeared, Proton's record was rewritten for another
+        one: another client connected (the CLI may have exited already), so the
+        record and the protections are that connection's, never this one's to
+        clean up, change or write over. A record that was already there (one left
+        from before a reboot, say) is no such sign."""
+        connection_id = _connection_id(connection)
+        record = self._record()
+        if not connection_id or record is None or record[0] in (connection_id, _read_owned_id()):
+            return False
+        before = next((snap for seen, snap in self._snapshots if seen is connection), record)
+        return record != before
+
+    def _unless_superseded(self, check, connection) -> Callable[[], bool]:
+        """A connection's tear-down (its state Disconnected) stands down, whoever's
+        it was and whatever ended it, once another connection is on record."""
+        if check is None:
+            return lambda: self.superseded(connection)
+        return lambda: check() or self.superseded(connection)
+
     def _another_client_involved(self) -> bool:
         if self.taking_over:  # the user's own Kill Switch change: theirs to make
             return _another_client_active()
@@ -463,17 +505,21 @@ class _SharedProtections:
             # through it): ended by something else.
             ended_elsewhere = previous in (1, 2) and protections._last_type == 0
             check = protections._other_client_check(state, ended_elsewhere=ended_elsewhere)
+            if connection is not None:
+                protections.note(connection)
+                check = protections._unless_superseded(check, connection)
             if check is None or context is None:
-                result = await update(state, *args, **kwargs)
-                protections._mark_own(state, connection)
-                return result
+                return await update(state, *args, **kwargs)
             undo: list[Callable[[], None]] = []
-            protections._guard(context, connection, None, check, undo)
+            guard = protections._guard(context, connection, None, check, undo)
             if starting and protections._start_undo is not None:
                 protections._start_undo.extend(undo)  # kept until the start is over
                 return await update(state, *args, **kwargs)
             try:
-                return await update(state, *args, **kwargs)
+                result = await update(state, *args, **kwargs)
+                if not guard.tripped:
+                    protections._mark_own(state, connection)
+                return result
             finally:
                 _undo_all(undo)
 
@@ -483,6 +529,9 @@ class _SharedProtections:
             async def call(*args, **kwargs):
                 state = connector.current_state
                 check = protections._other_client_check(state, applying=True) if state is not None else None
+                connection = getattr(getattr(state, "context", None), "connection", None)
+                if connection is not None:  # the plugin's own one in Error, say, overtaken
+                    check = protections._unless_superseded(check, connection)
                 if check is None:
                     return await original(*args, **kwargs)
                 undo: list[Callable[[], None]] = []

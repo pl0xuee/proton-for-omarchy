@@ -171,22 +171,40 @@ class _LoginTunnelGuard:
         self.started = False   # the connector reported Connecting for this connect
         self.settled = False   # ... and then Disconnected: Proton's tear-down is over
         self.in_connect = True  # the connect that installed it has not returned yet
+        self._activation = None  # NetworkManager's answer to this connection's activation
         self._context = getattr(states_module, "StateContext", None)
         self._undo: list[Callable[[], None]] = []
 
     def check(self) -> bool:
         """True once another client's tunnel was seen before this connection's
-        own activation (after it, proton0 is the plugin's own tunnel)."""
-        if not self.tripped and not self.activated and _tunnel_device_up():
+        own activation (after it, proton0 is the plugin's own tunnel). Every
+        step that would touch what another client set up asks again: a tunnel
+        can come up between two steps, a cancelled set-up's tear-down included."""
+        if self.tripped or self._settle_activation():
+            return self.tripped
+        if self._activation is not None:
+            return False  # NetworkManager is still answering: proton0 may be this connection's
+        if _tunnel_device_up():
             self.tripped = True
         return self.tripped
+
+    def _settle_activation(self) -> bool:
+        """Whether NetworkManager accepted this connection's activation. Only then
+        is proton0 the plugin's own; if it refused (another tunnel took the device,
+        say), the steps that follow keep checking for another client's tunnel."""
+        future = self._activation
+        if not self.activated and future is not None and future.done():
+            self._activation = None
+            if not future.cancelled() and future.exception() is None:
+                self.activated = True
+        return self.activated
 
     def done_with_connector(self) -> bool:
         """Whether the wrappers can go: the connection is the plugin's own (it was
         activated), or Proton's tear-down after standing down has finished. A Down
         while connecting reaches Disconnected only through a queued event, which
         must still find the kill switch and split tunneling wrapped."""
-        return self.settled or (self.activated and not self.tripped)
+        return self.settled or (self._settle_activation() and not self.tripped)
 
     def observe(self, kind: int) -> None:
         if kind == 1:
@@ -245,13 +263,14 @@ class _LoginTunnelGuard:
             def start_connection_async(nm_connection, *args, **kwargs):
                 if guard.check():
                     return _refused_activation("Another Proton VPN tunnel is already up")
-                guard.activated = True
-                return start(nm_connection, *args, **kwargs)
+                future = start(nm_connection, *args, **kwargs)
+                guard._activation = future
+                return future
             connection.start_connection_async = start_connection_async
         for name in ("add_persistence", "remove_persistence"):
             original = getattr(connection, name, None)
             if callable(original):
-                setattr(connection, name, self._unless_tripped(original))
+                setattr(connection, name, self._unless_other_tunnel(original))
         if self._context is None:
             return
         for attr, factory in (("kill_switch", _GuardedKillSwitch), ("split_tunneling", _GuardedSplitTunneling)):
@@ -266,11 +285,11 @@ class _LoginTunnelGuard:
                     setattr(self._context, attr, inner)
             self._undo.append(undo)
 
-    def _unless_tripped(self, original):
+    def _unless_other_tunnel(self, original):
         guard = self
 
         async def call(*args, **kwargs):
-            if guard.tripped:
+            if guard.check():
                 return None
             return await original(*args, **kwargs)
         return call
@@ -298,17 +317,17 @@ class _GuardedKillSwitch:
         return await self._inner.enable(*args, **kwargs)
 
     async def disable(self, *args, **kwargs):
-        if self._guard.tripped:
+        if self._guard.check():
             return None
         return await self._inner.disable(*args, **kwargs)
 
     async def enable_ipv6_leak_protection(self, *args, **kwargs):
-        if self._guard.tripped:
+        if self._guard.check():
             return None
         return await self._inner.enable_ipv6_leak_protection(*args, **kwargs)
 
     async def disable_ipv6_leak_protection(self, *args, **kwargs):
-        if self._guard.tripped:
+        if self._guard.check():
             return None
         return await self._inner.disable_ipv6_leak_protection(*args, **kwargs)
 
@@ -325,7 +344,7 @@ class _GuardedSplitTunneling:
         return getattr(self._inner, name)
 
     async def clear_config(self, *args, **kwargs):
-        if self._guard.tripped:
+        if self._guard.check():
             return None
         return await self._inner.clear_config(*args, **kwargs)
 
@@ -1317,12 +1336,12 @@ class ProtonClient:
         except asyncio.TimeoutError as exc:
             self.pending_target = None
             await self._safe_disconnect()
-            if guard is not None and guard.tripped:
+            if guard is not None and guard.check():
                 raise ProtocolError("already_connected", "A VPN connection is already up") from exc
             raise ProtocolError("timeout", "Connecting took too long and was cancelled") from exc
         except asyncio.CancelledError:
             self.pending_target = None
-            if guard is not None and guard.tripped:
+            if guard is not None and guard.check():
                 # Stand down here, while the guard still keeps the other tunnel's
                 # kill switch and records as they are.
                 self._connect_started = False
@@ -1331,13 +1350,13 @@ class ProtonClient:
         except Exception as exc:  # noqa: BLE001
             self.pending_target = None
             await self._safe_disconnect()
-            if guard is not None and guard.tripped:
+            if guard is not None and guard.check():
                 raise ProtocolError("already_connected", "A VPN connection is already up") from exc
             raise ProtocolError("connect_failed", _error_text(exc)) from exc
         finally:
             if not waiter.done():
                 waiter.cancel()
-        if guard is not None and guard.tripped:
+        if guard is not None and guard.check():
             # Another client's tunnel came up during the set-up: activation was
             # refused, and the connector goes back to disconnected.
             self.pending_target = None

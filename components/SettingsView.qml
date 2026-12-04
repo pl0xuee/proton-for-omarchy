@@ -106,9 +106,11 @@ Item {
         root.confirmRequested(root.t("settings.disconnectForKs", "Disconnect temporarily to update the Kill Switch?"),
                               root.t("settings.disconnect", "Disconnect"),
                               function() {
-                                // "Temporarily": reconnect to the same place once the change is saved.
+                                // "Temporarily": reconnect to the same place once the change is saved,
+                                // unless the user connected, disconnected or signed out meanwhile.
+                                var intent = root.svc ? root.svc.intentSerial : 0
                                 root.applySetting(key, value, Object.assign({}, opts, { forceDisconnect: true }), function(saved) {
-                                  if (saved && root.svc) root.svc.reconnect()
+                                  if (saved && root.svc && root.svc.intentSerial === intent) root.svc.reconnect()
                                   if (done) done(saved)
                                 })
                               })

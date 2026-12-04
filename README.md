@@ -46,10 +46,20 @@ The restart loads the new panel files. When a new release is out, the Home tab s
    omarchy plugin remove pl0xuee.proton-for-omarchy
    ```
 
-3. Optional: delete the favorites and history file with `rm -f ~/.config/omarchy/proton-for-omarchy-state.json`.
+3. Optional: delete the favorites and history file, and any backups of it, with `rm -f ~/.config/omarchy/proton-for-omarchy-state.json*`.
 4. Optional: if you installed Proton VPN only for this plugin, run `sudo systemctl disable --now proton.VPN.service` and `sudo pacman -Rns proton-vpn-cli`.
 
-The plugin changes no system files. Its only writes are the favorites file above and two small per-session markers in `$XDG_RUNTIME_DIR` (startup connect, and when the current connection started), which are cleared at logout. Proton VPN settings belong to Proton's own config, which is kept so the Proton app still works.
+The plugin changes no system files. Its only writes are the favorites file above (with a small `.lock` file next to it, plus a `.corrupt` backup if it ever finds that file damaged) and two small per-session markers in `$XDG_RUNTIME_DIR` (startup connect, and when the current connection started), which are cleared at logout. Proton VPN settings belong to Proton's own config, which is kept so the Proton app still works.
+
+## Permissions and system changes
+
+The plugin itself never runs `sudo`, `pkexec` or a package manager, and installs nothing when it loads. Root is only involved in steps you run yourself:
+
+- `scripts/install-deps.sh` installs the two packages listed under Requirements, only if they are missing, with `omarchy-pkg-add` (or `sudo pacman -S --needed` when that is not available). Nothing is downloaded from outside Arch's official repos. It then offers to enable Proton's `proton.VPN.service` daemon, which only Split Tunneling needs, and does so only if you say yes or pass `--yes`. The panel's **Install requirements** button runs this same script in a visible terminal.
+- `scripts/install-local.sh` copies the plugin's own files into `~/.config/omarchy/plugins/` and enables it. It needs no root.
+- The `sudo systemctl enable --now proton.VPN.service` command shown in the panel is a hint for you to copy; the plugin does not run it.
+
+Neither script edits sudoers, system configuration or anything outside the plugin's folder and the packages above.
 
 ## Using it
 

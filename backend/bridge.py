@@ -27,6 +27,9 @@ log = protocol.install_redacting_logger()
 # Commands that change VPN/account/settings state run one at a time.
 SERIALIZED = {"connect", "disconnect", "reconnect", "set_setting", "auth_login", "auth_2fa_totp",
               "auth_2fa_fido2_start", "auth_logout", "auth_refresh_account", "refresh_servers"}
+# Commands that state what the connection should be. Each one replaces every
+# earlier intent: an in-flight connect is aborted and a queued one is dropped.
+INTENT = {"connect", "disconnect", "reconnect", "cancel_connect", "auth_logout"}
 CLIPBOARD_MAX = 256  # per line
 CLIPBOARD_TOTAL_MAX = 2048  # whole copy (diagnostics are several lines)
 
@@ -61,6 +64,7 @@ class Bridge:
         from proton_client import ProtonClient  # noqa: PLC0415 - imports only stdlib + local modules
         self.client = ProtonClient(self.emit, self.profiles)
         self.tasks: set[asyncio.Task] = set()
+        self.intent = 0  # bumped by every INTENT command, on arrival
         self.ready = asyncio.Event()
 
     # -------------------------------------------------------------- output
@@ -86,15 +90,24 @@ class Bridge:
             cmd, params = msg["cmd"], msg["params"]
             if cmd not in ("ping", "diagnostics", "copy_clipboard", "check_update", "dismiss_update"):
                 await self.ready.wait()
-            if cmd in SERIALIZED:
-                superseding = cmd == "connect" and self.client.connect_in_progress()
+            superseding = False
+            if cmd in INTENT:
+                # A newer intent wins: abort a connect that is running (for example one
+                # still waiting for the network) instead of queueing behind it, so a
+                # disconnect is never acknowledged while an older connect can still finish.
+                self.intent += 1
+                superseding = self.client.connect_in_progress()
                 if superseding:
-                    # A second connect supersedes a hung one instead of queueing behind it.
-                    # The cleanup disconnect runs under the lock so it cannot hit a newer connect.
                     self.client.abort_connect()
+            my_intent = self.intent
+            if cmd in SERIALIZED:
                 async with self.lock:
+                    # The cleanup disconnect runs under the lock so it cannot hit a newer connect.
                     if superseding:
                         await self.client.settle_after_abort()
+                    if cmd in ("connect", "reconnect") and my_intent != self.intent:
+                        # Queued behind the lock and replaced by a later intent meanwhile.
+                        raise ProtocolError("cancelled", "Cancelled")
                     data = await self.dispatch(cmd, params)
             else:
                 data = await self.dispatch(cmd, params)

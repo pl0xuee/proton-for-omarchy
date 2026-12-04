@@ -32,6 +32,10 @@ CONNECT_TIMEOUT = 40.0
 # Connect at login: wait this long for the network (DHCP, Wi-Fi) to come up
 # before handing over to Proton, whose own reachability check gives up at once.
 NETWORK_WAIT = 60.0
+# Upper bound for a step that talks to Proton's API while holding the bridge
+# lock (server refresh, certificate and config before connecting), so one slow
+# request can never hold up a disconnect or sign-out indefinitely.
+API_STEP_TIMEOUT = 25.0
 SERVER_LIST_STARTUP_WAIT = 10.0
 NETWORK_PROBE_TIMEOUT = 2.0
 NETWORK_PROBE_INTERVAL = 2.0
@@ -422,9 +426,11 @@ class ProtonClient:
         session = self.api._session_holder.session  # noqa: SLF001 - no public "force" refresh
         try:
             if force or self.api.server_list is None:
-                await session.fetch_server_list()
+                await asyncio.wait_for(session.fetch_server_list(), API_STEP_TIMEOUT)
             else:
-                await session.update_server_loads()
+                await asyncio.wait_for(session.update_server_loads(), API_STEP_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise ProtocolError("timeout", "Proton's servers did not answer in time") from exc
         except Exception as exc:  # noqa: BLE001
             raise ProtocolError("refresh_failed", _error_text(exc)) from exc
         self._rebuild_index(self.api.server_list)
@@ -818,11 +824,17 @@ class ProtonClient:
         if wait_for_network:
             await self._wait_for_network(logical.name)
         refresher = self.api.refresher
-        try:
+
+        async def prepare():
             await refresher.update_certificate_if_necessary()
-            client_config = await refresher.get_up_to_date_client_config()
+            config = await refresher.get_up_to_date_client_config()
+            return config, await self.api.load_settings()
+
+        try:
+            client_config, settings = await asyncio.wait_for(prepare(), API_STEP_TIMEOUT)
             vpn_server = self.connector.get_vpn_server(logical, client_config)
-            settings = await self.api.load_settings()
+        except asyncio.TimeoutError as exc:
+            raise ProtocolError("timeout", "Proton's servers did not answer in time") from exc
         except Exception as exc:  # noqa: BLE001
             raise ProtocolError("connect_failed", _error_text(exc)) from exc
         old_conn = self.connector.current_connection
@@ -947,6 +959,16 @@ class ProtonClient:
         return {"disconnected": True}
 
     async def reconnect(self) -> dict:
+        # The whole reconnect, its disconnect step included, counts as a connect in
+        # progress, so a later disconnect or connect aborts it instead of waiting.
+        self._connect_task = asyncio.current_task()
+        try:
+            return await self._reconnect()
+        finally:
+            if self._connect_task is asyncio.current_task():
+                self._connect_task = None
+
+    async def _reconnect(self) -> dict:
         target = (self.last_target or {}).get("target")
         if not target:
             server = (self.last_state.get("server") or {}).get("name")

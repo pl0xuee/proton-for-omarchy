@@ -75,6 +75,11 @@ Item {
   property string _desired: ""
   property string pendingLabel: ""
   property bool switching: false   // "Switch to fastest" in flight (loads refresh + reconnect)
+  // Bumped by every connection action (connect, disconnect, cancel, reconnect, sign
+  // out). A reply only touches _desired and pendingLabel while it is still the
+  // latest action; settings use it to skip a follow-up reconnect the user overruled.
+  property int intentSerial: 0
+  property bool _loggingOut: false
   readonly property real _startedAtMs: Date.now()
   readonly property string connectionState: {
     if (_desired === "connected" && realState !== "connected" && realState !== "error") return "connecting"
@@ -332,8 +337,9 @@ Item {
   }
 
   function connectTarget(target, label, done, waitForNetwork) {
-    if (!loggedIn) return
+    if (!loggedIn) { if (done) done(false, { code: "not_logged_in" }); return }
     if (!waitForNetwork) _cancelStartupConnect()  // the user took over
+    var serial = ++intentSerial
     _desired = "connected"
     pendingLabel = label || ""
     actionError = ""
@@ -345,14 +351,18 @@ Item {
     }
     // Waiting for the network can take up to a minute before connecting starts.
     request("connect", params, function(ok, data, error) {
-      pendingLabel = ""
-      if (!ok) {
-        // A superseded request replies "cancelled"; whoever superseded it owns _desired now.
-        if (!error || error.code !== "cancelled") _desired = ""
-        if (error && error.code === "upgrade_required" && !(done && done(false, error))) offerUpgrade(Model.sanitizeText(error.message || "", 120))
-        else if (error && error.code !== "cancelled" && !(done && done(false, error))) _actionFailed(error)
-      } else if (done) done(true, null)
-    }, waitForNetwork ? 150000 : 60000)
+      var latest = serial === intentSerial  // otherwise a newer action owns the UI state
+      if (latest) pendingLabel = ""
+      if (ok) { if (done) done(true, null); return }
+      var code = error ? String(error.code || "") : ""
+      if (latest && code !== "cancelled") _desired = ""
+      // Gave up waiting: make sure the backend drops it too, so it cannot connect later.
+      if (code === "timeout" && latest) request("cancel_connect", {}, null, 30000)
+      if (done && done(false, error)) return
+      if (code === "cancelled") return
+      if (code === "upgrade_required") offerUpgrade(Model.sanitizeText(error.message || "", 120))
+      else _actionFailed(error)
+    }, waitForNetwork ? 150000 : 90000)
   }
 
   // ------------------------------------------------- connect on startup
@@ -445,7 +455,7 @@ Item {
 
   // Leave a slow or broken server for the fastest *other* one, using fresh loads.
   function switchToFastest() {
-    if (switching) return
+    if (switching || !loggedIn) return
     switching = true
     connectTarget({ targetType: "fastest", avoidCurrent: true }, strings.t("home.fastest", "Fastest server"),
                   function() { root.switching = false; return false })
@@ -455,31 +465,41 @@ Item {
 
   function disconnect() {
     _cancelStartupConnect()
+    var serial = ++intentSerial
     _desired = "disconnected"
     actionError = ""
     request("disconnect", {}, function(ok, data, error) {
-      if (!ok) { _desired = ""; _actionFailed(error) }
+      // Done either way: follow the real state again, so a stale "disconnected"
+      // intent can never pin the UI on "disconnecting".
+      if (serial === intentSerial) _desired = ""
+      if (!ok) _actionFailed(error)
     }, 30000)
   }
 
   function cancelConnect() {
     _cancelStartupConnect()
+    var serial = ++intentSerial
     _desired = "disconnected"
-    request("cancel_connect", {}, function(ok) { if (!ok) _desired = "" }, 30000)
+    request("cancel_connect", {}, function() { if (serial === intentSerial) _desired = "" }, 30000)
   }
 
   function toggleConnection() {
     if (!loggedIn) return
     if (connectionState === "connecting") cancelConnect()
-    else if (connectionState === "connected" || connectionState === "error") disconnect()
+    else if (connectionState === "connected" || connectionState === "error" || connectionState === "disconnecting") disconnect()
     else if (connectionState === "disconnected") quickConnect()
   }
 
   function reconnect() {
+    if (!loggedIn) return
+    _cancelStartupConnect()
+    var serial = ++intentSerial
     _desired = "connected"
     request("reconnect", {}, function(ok, data, error) {
-      if (!ok) { _desired = ""; _actionFailed(error) }
-    }, 90000)
+      if (ok || serial !== intentSerial) return
+      _desired = ""
+      if (!error || error.code !== "cancelled") _actionFailed(error)
+    }, 120000)
   }
 
   function queryServers(params, callback) {
@@ -609,7 +629,15 @@ Item {
   }
 
   function logout() {
-    request("auth_logout", {}, function(ok, data, error) { if (!ok) _actionFailed(error) }, 45000)
+    if (_loggingOut) return
+    _loggingOut = true
+    _cancelStartupConnect()  // signing out ends connect-at-login now, not after the reply
+    ++intentSerial
+    _desired = ""
+    request("auth_logout", {}, function(ok, data, error) {
+      _loggingOut = false
+      if (!ok) _actionFailed(error)
+    }, 45000)
   }
 
   function refreshAccount() {

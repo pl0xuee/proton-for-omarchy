@@ -33,7 +33,7 @@ class ProfileStoreTests(unittest.TestCase):
     def test_no_temp_files_left(self):
         store = ProfileStore(self.path)
         store.toggle_favorite("x", {"targetType": "server", "serverName": "CH#1"})
-        self.assertEqual(os.listdir(os.path.dirname(self.path)), ["state.json"])
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.path))), ["state.json", "state.json.lock"])
 
     def test_corrupt_file_recovers(self):
         os.makedirs(os.path.dirname(self.path))
@@ -79,6 +79,58 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertEqual([f["key"] for f in again.favorites], ["country:CH", "country:DE"])
         self.assertEqual(len(again.history), 1)
 
+    def test_rejected_file_kept_when_backup_fails(self):
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w") as fh:
+            fh.write("{not json")
+        from unittest import mock
+        with mock.patch("os.rename", side_effect=PermissionError("denied")):
+            store = ProfileStore(self.path)
+            self.assertTrue(store.unreadable)
+            store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+            with self.assertRaises(ProtocolError):
+                store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
+        with open(self.path) as fh:
+            self.assertEqual(fh.read(), "{not json")
+        # Once the backup works, the next change sets it aside and saves.
+        store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
+        with open(self.path + ".corrupt") as fh:
+            self.assertEqual(fh.read(), "{not json")
+        self.assertEqual(len(ProfileStore(self.path).favorites), 1)
+
+    def test_backups_never_replaced_and_wrong_shape_rejected(self):
+        os.makedirs(os.path.dirname(self.path))
+        for content in ("{not json", "[1, 2]"):
+            with open(self.path, "w") as fh:
+                fh.write(content)
+            ProfileStore(self.path)
+        with open(self.path + ".corrupt") as fh:
+            self.assertEqual(fh.read(), "{not json")
+        with open(self.path + ".corrupt.1") as fh:
+            self.assertEqual(fh.read(), "[1, 2]")
+
+    def test_two_stores_keep_each_others_changes(self):
+        a, b = ProfileStore(self.path), ProfileStore(self.path)  # e.g. old and new bridge
+        a.toggle_favorite("Switzerland", {"targetType": "country", "country": "CH"})
+        b.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+        again = ProfileStore(self.path)
+        self.assertEqual([f["key"] for f in again.favorites], ["country:CH"])
+        self.assertEqual(len(again.history), 1)
+
+    def test_newer_version_never_rewritten(self):
+        os.makedirs(os.path.dirname(self.path))
+        newer = {"version": 99, "favorites": [{"label": "CH", "target": {"targetType": "country", "country": "CH"}}],
+                 "somethingNew": [1, 2, 3]}
+        with open(self.path, "w") as fh:
+            json.dump(newer, fh)
+        store = ProfileStore(self.path)
+        self.assertEqual(len(store.favorites), 1)  # still shown
+        store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+        with self.assertRaises(ProtocolError):
+            store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
+        with open(self.path) as fh:
+            self.assertEqual(json.load(fh), newer)
+
     def test_invalid_entries_dropped(self):
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, "w") as fh:
@@ -96,6 +148,7 @@ class ProfileStoreTests(unittest.TestCase):
         for i in range(MAX_FAVORITES):
             store.favorites.append({"id": str(i), "key": f"server:X#{i}", "label": "x", "detail": "",
                                     "target": {"targetType": "server", "serverName": f"X#{i}", "features": []}, "ts": 0})
+        store.save()  # every change starts from the file, so the full list must be on disk
         with self.assertRaises(ProtocolError):
             store.toggle_favorite("new", {"targetType": "country", "country": "CH"})
 

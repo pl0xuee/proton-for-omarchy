@@ -3,10 +3,16 @@
 Stored in one small private JSON file written atomically (mkstemp in the same
 directory -> 0600 -> fsync -> os.replace) so a crash or power loss can never
 leave a half-written file, and other users can never read location history.
+Every change takes an flock on a sidecar `.lock` file and re-reads the file
+first, so two bridges (for example during a shell reload) never drop each
+other's changes.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -22,6 +28,7 @@ MAX_FAVORITES = 50
 MAX_RECENTS = 5
 MAX_HISTORY = 30
 MAX_STATE_BYTES = 1 << 20
+MAX_BACKUPS = 5  # .corrupt, .corrupt.1 ... .corrupt.4
 _VERSION_RE = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$")
 _COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 
@@ -82,6 +89,18 @@ def key_to_id(key: str) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
+def _mutation(fn):
+    """Run a change under the file lock, starting from what is on disk now. A
+    failed read is retried here too, so a write never starts from the empty lists
+    that stood in for an unreadable file."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._file_lock():
+            self.load()
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class ProfileStore:
     def __init__(self, path: str | None = None):
         self.path = path or default_state_path()
@@ -104,27 +123,45 @@ class ProfileStore:
                 raise ValueError("not a small regular file")
             with open(self.path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
+            if not isinstance(raw, dict):
+                raise ValueError("not a JSON object")
+            version = raw.get("version")
+            if isinstance(version, int) and not isinstance(version, bool) and version > STATE_VERSION:
+                # Written by a newer release: show it, but never rewrite it in the
+                # older format, which would drop whatever that release added.
+                self.unreadable = True
         except FileNotFoundError:
             raw = {}
         except (ValueError, RecursionError):
-            # Corrupt: keep a copy for the user, start clean.
-            try:
-                os.replace(self.path, self.path + ".corrupt")
-            except OSError:
-                pass
+            # Rejected (corrupt, wrong shape, not a regular file): move it aside for
+            # the user and start clean. If it cannot be moved aside, it stays the
+            # only copy, so block writes exactly as for an unreadable file.
+            self.unreadable = not self._set_aside()
             raw = {}
         except OSError:
             # Unreadable right now (permissions, I/O): leave the file alone and
             # refuse to write over it until a later read succeeds.
             self.unreadable = True
             raw = {}
-        if not isinstance(raw, dict):
-            raw = {}
         self.favorites = self._sanitize_list(raw.get("favorites"), MAX_FAVORITES)
         self.recents = self._sanitize_list(raw.get("recents"), MAX_RECENTS)
         dismissed = raw.get("dismissedUpdate")
         self.dismissed_update = dismissed if isinstance(dismissed, str) and _VERSION_RE.match(dismissed) else ""
         self.history = self._sanitize_history(raw.get("history"))
+
+    def _set_aside(self) -> bool:
+        """Move a rejected state file to a free `.corrupt` name, never replacing an
+        earlier backup. Returns False when the file is still in place."""
+        for n in range(MAX_BACKUPS):
+            dest = self.path + (".corrupt" if n == 0 else f".corrupt.{n}")
+            if os.path.lexists(dest):
+                continue
+            try:
+                os.rename(self.path, dest)
+                return True
+            except OSError:
+                return False
+        return False  # every backup slot is taken: keep the file, block writes
 
     @staticmethod
     def _history_entry(item: Any) -> dict | None:
@@ -182,11 +219,20 @@ class ProfileStore:
                 break
         return out
 
-    def _refresh(self) -> None:
-        """Retry a failed load before changing anything, so a write never starts
-        from the empty lists that stood in for an unreadable file."""
-        if self.unreadable:
-            self.load()
+    @contextlib.contextmanager
+    def _file_lock(self):
+        fd = -1
+        try:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            pass  # no lock possible: the write below fails the same way and is reported
+        try:
+            yield
+        finally:
+            if fd >= 0:
+                os.close(fd)  # releases the lock
 
     def save(self) -> None:
         try:
@@ -238,8 +284,8 @@ class ProfileStore:
     def is_favorite(self, key: str) -> bool:
         return any(f["key"] == key for f in self.favorites)
 
+    @_mutation
     def toggle_favorite(self, label: str, target_params: dict, detail: str = "") -> bool:
-        self._refresh()
         target = connect_target(target_params)
         target.pop("avoidCurrent", None)  # a one-off switch hint, never part of a saved target
         if target["targetType"] == "profile":
@@ -256,10 +302,10 @@ class ProfileStore:
                                         "ts": int(time.time())}])
         return True
 
+    @_mutation
     def save_profile(self, profile: dict, describe=None) -> dict:
         """Save a named profile. `describe(target)` gives the "what it connects to"
         line shown under the name, so it stays right after a rename."""
-        self._refresh()
         if not isinstance(profile, dict):
             raise ProtocolError("bad_param", "profile must be an object")
         target = connect_target(profile.get("target") or {})
@@ -289,16 +335,16 @@ class ProfileStore:
         self._commit(self.favorites + [entry])
         return entry
 
+    @_mutation
     def delete_profile(self, profile_id: str) -> bool:
-        self._refresh()
         kept = [f for f in self.favorites if f["id"] != profile_id]
         if len(kept) == len(self.favorites):
             return False
         self._commit(kept)
         return True
 
+    @_mutation
     def dismiss_update(self, version: str) -> None:
-        self._refresh()
         if not _VERSION_RE.match(version):
             raise ProtocolError("bad_param", "Invalid version")
         previous = self.dismissed_update
@@ -309,8 +355,8 @@ class ProfileStore:
             self.dismissed_update = previous
             raise
 
+    @_mutation
     def add_history(self, session: dict) -> None:
-        self._refresh()
         entry = self._history_entry(session)
         if entry is None:
             return
@@ -321,8 +367,8 @@ class ProfileStore:
         except ProtocolError:
             self.history = previous
 
+    @_mutation
     def clear_history(self) -> None:
-        self._refresh()
         previous = self.history
         self.history = []
         try:
@@ -337,8 +383,8 @@ class ProfileStore:
                 return item
         return None
 
+    @_mutation
     def add_recent(self, label: str, target: dict, detail: str = "") -> None:
-        self._refresh()
         if target.get("targetType") in ("profile", "fastest", "random"):
             return
         key = target_key(target)

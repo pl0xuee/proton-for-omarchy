@@ -83,6 +83,9 @@ class FakeSplitTunneling:
         self.log.append("split tunneling cleared")
 
 
+SYS_NET_FOR_TESTS = [""]
+
+
 class FakeConnection:
     """Proton's NetworkManager connection, reduced to the steps of start()."""
 
@@ -92,7 +95,25 @@ class FakeConnection:
 
     def start_connection_async(self, nm_connection):
         import concurrent.futures
+        import threading
         future = concurrent.futures.Future()
+        future.set_running_or_notify_cancel()
+        pending = getattr(self.during_setup, "pending_activation", None)
+        if pending:
+            self.log.append("activation requested")
+            if pending in ("fails", "late"):  # the app's tunnel holds proton0
+                open(os.path.join(SYS_NET_FOR_TESTS[0], "proton0"), "w").close()
+
+            def answer():
+                if pending in ("fails", "late"):
+                    future.set_exception(RuntimeError("proton0 is in use"))
+                else:
+                    self.during_setup.own_tunnel_up()
+                    future.set_result(object())
+            # "late": answers (refusing) only well after the guard stopped waiting.
+            threading.Timer(1.0 if pending == "late" else 0.2, answer).start()
+            self.during_setup.mark("activation requested")
+            return future
         if getattr(self.during_setup, "device_taken_at_activation", lambda: False)():
             self.log.append("activation failed")
             future.set_exception(RuntimeError("proton0 is in use"))
@@ -219,6 +240,7 @@ class SignOutTests(unittest.TestCase):
         os.makedirs(self.sys_net)
         self._sys_net = getattr(proton_client, "SYS_NET", None)
         proton_client.SYS_NET = self.sys_net
+        SYS_NET_FOR_TESTS[0] = self.sys_net
         self.settings = os.path.join(self.tmp.name, "settings.json")
         with open(self.settings, "w") as fh:
             fh.write('{"killswitch": 1}')
@@ -334,7 +356,8 @@ class SignOutTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "already_connected")
         self.assertEqual(connected, [])  # the official tunnel was never taken over
 
-    def connect_at_login_with(self, app_connects_at, cancel_at=None, after_failed=False, fail_at=None):
+    def connect_at_login_with(self, app_connects_at, cancel_at=None, after_failed=False, fail_at=None,
+                              pending_activation=None):
         """Runs a connect at login through the connector's whole set-up; the
         official app brings its tunnel up at the given step."""
         from unittest import mock
@@ -343,7 +366,7 @@ class SignOutTests(unittest.TestCase):
         class StateContext:
             kill_switch = FakeKillSwitch(log)
             split_tunneling = FakeSplitTunneling(log)
-        states = SimpleNamespace(StateContext=StateContext)
+        states = SimpleNamespace(StateContext=StateContext, Connecting=type("Connecting", (), {}))
 
         seen = []
 
@@ -367,7 +390,12 @@ class SignOutTests(unittest.TestCase):
             self.app_tunnel_device_up()
             return True
         during_setup.device_taken_at_activation = device_taken_at_activation
+        # NetworkManager answers the activation request a moment later: "fails" while
+        # the app's tunnel holds proton0, or "succeeds", bringing the plugin's own up.
+        during_setup.pending_activation = pending_activation
+        during_setup.mark = seen.append
         connector = MachineConnector(states, log, during_setup, self.client.status_update)
+        connector.current_state = None
         if after_failed:  # the last connect failed, so Proton's connector is in Error
             connector.state = 4
             connector.current_connection = SimpleNamespace(remove_persistence=self._old_record_removal(log))
@@ -402,7 +430,11 @@ class SignOutTests(unittest.TestCase):
         target = {"targetType": "fastest", "features": []}
         async def run():
             task = asyncio.ensure_future(self.client._connect(target, wait_for_network=True))
-            if cancel_at is not None:
+            if pending_activation is not None:
+                while "activation requested" not in seen:
+                    await asyncio.sleep(0)
+                task.cancel()  # the user cancels while NetworkManager is still answering
+            elif cancel_at is not None:
                 while app_connects_at not in seen:
                     await asyncio.sleep(0)
                 await asyncio.sleep(0.01)
@@ -411,6 +443,8 @@ class SignOutTests(unittest.TestCase):
                 outcome = await task
             except (ProtocolError, asyncio.CancelledError) as exc:
                 outcome = exc
+            if isinstance(outcome, asyncio.CancelledError):
+                await self.client.settle_after_abort()  # what the bridge does after a cancel
             while any(not t.done() for t in connector.queued):  # Proton's queued events finish
                 await asyncio.sleep(0.001)
             return outcome
@@ -495,6 +529,40 @@ class SignOutTests(unittest.TestCase):
         self.assertNotIn("split tunneling cleared", log)
         self.assertNotIn("shared record written", log)
         self.assertNotIn("shared record removed", log)
+        self.assertEqual(connector.state, 0)
+        self.assertIsNone(self.client._login_guard)
+
+    def test_a_tear_down_waits_for_networkmanagers_answer_before_touching_anything(self):
+        # Cancelled while NetworkManager still answers the activation request: whose
+        # proton0 is up is unknown until it answers.
+        result, log, connector = self.connect_at_login_with(None, pending_activation="fails")
+        self.assertIsInstance(result, asyncio.CancelledError)
+        self.assertEqual([e for e in log if "kill switch" in e or "ipv6" in e], ["kill switch on"])
+        self.assertNotIn("split tunneling cleared", log)
+        self.assertNotIn("shared record removed", log)
+        self.assertNotIn("shared record written", log)
+        self.assertEqual(connector.state, 0)
+        self.assertIsNone(self.client._login_guard)
+        os.unlink(os.path.join(self.sys_net, "proton0"))
+
+    def test_without_an_answer_from_networkmanager_a_tunnel_that_is_up_is_left_alone(self):
+        from unittest import mock
+        with mock.patch.object(proton_client, "ACTIVATION_ANSWER_TIMEOUT", 0.05):
+            result, log, connector = self.connect_at_login_with(None, pending_activation="late")
+        self.assertIsInstance(result, asyncio.CancelledError)
+        self.assertEqual([e for e in log if "kill switch" in e or "ipv6" in e], ["kill switch on"])
+        self.assertNotIn("split tunneling cleared", log)
+        self.assertNotIn("shared record removed", log)
+        self.assertEqual(connector.state, 0)
+        self.assertIsNone(self.client._login_guard)
+        os.unlink(os.path.join(self.sys_net, "proton0"))
+
+    def test_a_tear_down_after_an_accepted_activation_cleans_up_the_plugins_own_tunnel(self):
+        result, log, connector = self.connect_at_login_with(None, pending_activation="succeeds")
+        self.assertIsInstance(result, asyncio.CancelledError)
+        # The answer made proton0 the plugin's own, so Proton's tear-down runs in full.
+        self.assertEqual(log[-4:], ["shared record removed", "kill switch off", "ipv6 protection off",
+                                    "split tunneling cleared"])
         self.assertEqual(connector.state, 0)
         self.assertIsNone(self.client._login_guard)
 

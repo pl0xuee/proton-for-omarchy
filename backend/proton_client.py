@@ -42,6 +42,9 @@ API_STEP_TIMEOUT = 25.0
 SERVER_LIST_STARTUP_WAIT = 10.0
 NETWORK_PROBE_TIMEOUT = 2.0
 NETWORK_PROBE_INTERVAL = 2.0
+# How long a tear-down step waits for NetworkManager to answer the plugin's own
+# activation request before treating a proton0 that is up as another client's.
+ACTIVATION_ANSWER_TIMEOUT = 10.0
 DISCONNECT_TIMEOUT = 20.0
 FIDO2_TIMEOUT = 120.0
 MAX_DNS = 10
@@ -172,6 +175,7 @@ class _LoginTunnelGuard:
         self.settled = False   # ... and then Disconnected: Proton's tear-down is over
         self.in_connect = True  # the connect that installed it has not returned yet
         self._activation = None  # NetworkManager's answer to this connection's activation
+        self._answer_deadline: float | None = None
         self._context = getattr(states_module, "StateContext", None)
         self._undo: list[Callable[[], None]] = []
 
@@ -187,6 +191,31 @@ class _LoginTunnelGuard:
         if _tunnel_device_up():
             self.tripped = True
         return self.tripped
+
+    async def stand_down(self) -> bool:
+        """check() for a step that would undo or overwrite something: if
+        NetworkManager has not answered this connection's activation yet (a cancel
+        can start the tear-down then), whose proton0 is up is unknown, so the step
+        waits for the answer first. Without an answer in time, a proton0 that is up
+        is taken to be another client's and left alone."""
+        future = self._activation
+        if future is not None and not future.done() and not self.tripped:
+            loop = asyncio.get_running_loop()
+            if self._answer_deadline is None:  # one wait in all, however many steps ask
+                self._answer_deadline = loop.time() + ACTIVATION_ANSWER_TIMEOUT
+            answer = asyncio.wrap_future(future)
+            # A late answer after a timeout is read here, not logged as never retrieved.
+            answer.add_done_callback(lambda f: f.cancelled() or f.exception())
+            try:
+                await asyncio.wait_for(asyncio.shield(answer), max(0.0, self._answer_deadline - loop.time()))
+            except asyncio.TimeoutError:
+                if self._activation is future:
+                    self._activation = None  # unanswered: no longer treated as this connection's
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - a refused activation; settled below
+                pass
+        return self.check()
 
     def _settle_activation(self) -> bool:
         """Whether NetworkManager accepted this connection's activation. Only then
@@ -222,7 +251,7 @@ class _LoginTunnelGuard:
             guard = self
 
             async def remove_persistence(*args, **kwargs):
-                if guard.check():
+                if await guard.stand_down():
                     return None
                 return await original(*args, **kwargs)
             current.remove_persistence = remove_persistence
@@ -289,7 +318,7 @@ class _LoginTunnelGuard:
         guard = self
 
         async def call(*args, **kwargs):
-            if guard.check():
+            if await guard.stand_down():
                 return None
             return await original(*args, **kwargs)
         return call
@@ -312,22 +341,22 @@ class _GuardedKillSwitch:
         return getattr(self._inner, name)
 
     async def enable(self, *args, **kwargs):
-        if self._guard.check():
+        if await self._guard.stand_down():
             return None
         return await self._inner.enable(*args, **kwargs)
 
     async def disable(self, *args, **kwargs):
-        if self._guard.check():
+        if await self._guard.stand_down():
             return None
         return await self._inner.disable(*args, **kwargs)
 
     async def enable_ipv6_leak_protection(self, *args, **kwargs):
-        if self._guard.check():
+        if await self._guard.stand_down():
             return None
         return await self._inner.enable_ipv6_leak_protection(*args, **kwargs)
 
     async def disable_ipv6_leak_protection(self, *args, **kwargs):
-        if self._guard.check():
+        if await self._guard.stand_down():
             return None
         return await self._inner.disable_ipv6_leak_protection(*args, **kwargs)
 
@@ -344,7 +373,7 @@ class _GuardedSplitTunneling:
         return getattr(self._inner, name)
 
     async def clear_config(self, *args, **kwargs):
-        if self._guard.check():
+        if await self._guard.stand_down():
             return None
         return await self._inner.clear_config(*args, **kwargs)
 
@@ -1336,12 +1365,12 @@ class ProtonClient:
         except asyncio.TimeoutError as exc:
             self.pending_target = None
             await self._safe_disconnect()
-            if guard is not None and guard.check():
+            if guard is not None and await guard.stand_down():
                 raise ProtocolError("already_connected", "A VPN connection is already up") from exc
             raise ProtocolError("timeout", "Connecting took too long and was cancelled") from exc
         except asyncio.CancelledError:
             self.pending_target = None
-            if guard is not None and guard.check():
+            if guard is not None and await guard.stand_down():
                 # Stand down here, while the guard still keeps the other tunnel's
                 # kill switch and records as they are.
                 self._connect_started = False
@@ -1350,13 +1379,13 @@ class ProtonClient:
         except Exception as exc:  # noqa: BLE001
             self.pending_target = None
             await self._safe_disconnect()
-            if guard is not None and guard.check():
+            if guard is not None and await guard.stand_down():
                 raise ProtocolError("already_connected", "A VPN connection is already up") from exc
             raise ProtocolError("connect_failed", _error_text(exc)) from exc
         finally:
             if not waiter.done():
                 waiter.cancel()
-        if guard is not None and guard.check():
+        if guard is not None and await guard.stand_down():
             # Another client's tunnel came up during the set-up: activation was
             # refused, and the connector goes back to disconnected.
             self.pending_target = None

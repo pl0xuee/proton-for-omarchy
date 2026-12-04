@@ -131,6 +131,68 @@ class ProfileStoreTests(unittest.TestCase):
         with open(self.path) as fh:
             self.assertEqual(json.load(fh), newer)
 
+    def _write_raw(self, text):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path, "w") as fh:
+            fh.write(text)
+
+    def test_startup_without_lock_never_moves_or_writes(self):
+        import fcntl
+        from unittest import mock
+        self._write_raw("{not json")
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        holder = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(holder, fcntl.LOCK_EX)  # another bridge is mid-change
+        try:
+            with mock.patch("profiles.LOCK_TIMEOUT", 0.2):
+                store = ProfileStore(self.path)
+                self.assertTrue(store.unreadable)
+                self.assertFalse(os.path.exists(self.path + ".corrupt"))
+                with self.assertRaises(ProtocolError):  # the bridge logs and skips it
+                    store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+                with self.assertRaises(ProtocolError):
+                    store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
+        finally:
+            os.close(holder)
+        with open(self.path) as fh:
+            self.assertEqual(fh.read(), "{not json")
+
+    def test_file_replaced_before_quarantine_is_kept(self):
+        from unittest import mock
+        self._write_raw("{not json")
+        valid = {"favorites": [{"label": "CH", "target": {"targetType": "country", "country": "CH"}}]}
+        original = ProfileStore._set_aside
+
+        def other_bridge_writes_first(store, seen):
+            # An older bridge (no lock) replaces the file between our read and the move.
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(valid, fh)
+            os.replace(tmp, self.path)
+            return original(store, seen)
+
+        with mock.patch.object(ProfileStore, "_set_aside", other_bridge_writes_first):
+            store = ProfileStore(self.path)
+        self.assertFalse(store.unreadable)
+        self.assertEqual([f["key"] for f in store.favorites], ["country:CH"])
+        self.assertFalse(os.path.exists(self.path + ".corrupt"))
+        with open(self.path) as fh:
+            self.assertEqual(json.load(fh), valid)
+
+    def test_no_mutation_when_lock_cannot_be_taken(self):
+        store = ProfileStore(self.path)
+        store.toggle_favorite("Switzerland", {"targetType": "country", "country": "CH"})
+        with open(self.path) as fh:
+            before = fh.read()
+        os.unlink(self.path + ".lock")
+        os.mkdir(self.path + ".lock")  # lock impossible
+        with self.assertRaises(ProtocolError):
+            store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
+        with self.assertRaises(ProtocolError):
+            store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+        with open(self.path) as fh:
+            self.assertEqual(fh.read(), before)
+
     def test_invalid_entries_dropped(self):
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, "w") as fh:

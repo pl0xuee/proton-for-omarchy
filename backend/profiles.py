@@ -10,7 +10,6 @@ other's changes.
 
 from __future__ import annotations
 
-import contextlib
 import fcntl
 import functools
 import hashlib
@@ -28,6 +27,7 @@ MAX_FAVORITES = 50
 MAX_RECENTS = 5
 MAX_HISTORY = 30
 MAX_STATE_BYTES = 1 << 20
+LOCK_TIMEOUT = 5.0  # seconds to wait for another bridge's change to finish
 MAX_BACKUPS = 5  # .corrupt, .corrupt.1 ... .corrupt.4
 _VERSION_RE = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$")
 _COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
@@ -89,15 +89,27 @@ def key_to_id(key: str) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
+def _identity(info: os.stat_result) -> tuple:
+    """Which file this is and which version of it: an atomic replace by another
+    writer always changes the inode."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 def _mutation(fn):
     """Run a change under the file lock, starting from what is on disk now. A
     failed read is retried here too, so a write never starts from the empty lists
-    that stood in for an unreadable file."""
+    that stood in for an unreadable file. Without the lock nothing is changed."""
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
-        with self._file_lock():
+        try:
+            fd = self._acquire_lock()
+        except OSError as exc:
+            raise ProtocolError("save_failed", "Could not save favorites") from exc
+        try:
             self.load()
             return fn(self, *args, **kwargs)
+        finally:
+            os.close(fd)  # releases the lock
     return wrapper
 
 
@@ -111,17 +123,66 @@ class ProfileStore:
         # True while the state file exists but could not be read: writing then
         # would replace the user's saved favorites and history with empty lists.
         self.unreadable = False
-        self.load()
+        # The first read can move a rejected file aside, so it takes the lock too.
+        # Without the lock, read only: nothing is moved, and writes stay blocked
+        # (every change needs the lock) until a later change gets it.
+        try:
+            fd = self._acquire_lock(create_dir=False)  # reading never creates the folder
+        except OSError:
+            self.load(set_aside=False)
+            return
+        try:
+            self.load()
+        finally:
+            os.close(fd)
 
     # --- persistence -------------------------------------------------------
 
-    def load(self) -> None:
+    def _acquire_lock(self, create_dir: bool = True) -> int:
+        """Exclusive flock on the sidecar `.lock` file, verified to still be the
+        file at that path (not one another process removed or replaced). Raises
+        OSError when it cannot be taken within LOCK_TIMEOUT."""
+        lock_path = self.path + ".lock"
+        if create_dir:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("lock file is not a regular file")
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held = False
+                else:
+                    held = True
+                    try:
+                        same = os.path.samestat(os.fstat(fd), os.lstat(lock_path))
+                    except FileNotFoundError:
+                        same = False
+                    if same:
+                        return fd
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(fd)
+            if time.monotonic() >= deadline:
+                raise OSError("state file is locked" if not held else "lock file keeps changing")
+            time.sleep(0.05)
+
+    def load(self, set_aside: bool = True, _attempt: int = 0) -> None:
+        """Read the state file. Callers hold the lock whenever `set_aside` is True."""
         self.unreadable = False
+        seen = None
         try:
             info = os.stat(self.path)
+            seen = _identity(info)
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STATE_BYTES:
                 raise ValueError("not a small regular file")
             with open(self.path, "r", encoding="utf-8") as fh:
+                if _identity(os.fstat(fh.fileno())) != seen:
+                    raise OSError("state file changed while opening it")
                 raw = json.load(fh)
             if not isinstance(raw, dict):
                 raise ValueError("not a JSON object")
@@ -136,7 +197,12 @@ class ProfileStore:
             # Rejected (corrupt, wrong shape, not a regular file): move it aside for
             # the user and start clean. If it cannot be moved aside, it stays the
             # only copy, so block writes exactly as for an unreadable file.
-            self.unreadable = not self._set_aside()
+            moved = self._set_aside(seen) if set_aside else None
+            if moved is False and _attempt < 2:
+                # Replaced since we read it (an older bridge without the lock wrote
+                # a new version): read that version instead of moving it.
+                return self.load(set_aside, _attempt + 1)
+            self.unreadable = moved is not True
             raw = {}
         except OSError:
             # Unreadable right now (permissions, I/O): leave the file alone and
@@ -149,9 +215,18 @@ class ProfileStore:
         self.dismissed_update = dismissed if isinstance(dismissed, str) and _VERSION_RE.match(dismissed) else ""
         self.history = self._sanitize_history(raw.get("history"))
 
-    def _set_aside(self) -> bool:
-        """Move a rejected state file to a free `.corrupt` name, never replacing an
-        earlier backup. Returns False when the file is still in place."""
+    def _set_aside(self, seen: tuple | None) -> bool | None:
+        """Move the rejected state file we read (`seen`) to a free `.corrupt` name,
+        never replacing an earlier backup. True when moved; False when the file on
+        disk is no longer the one we read, so it is left alone and read again;
+        None when it could not be moved and stays in place."""
+        try:
+            if seen is None or _identity(os.stat(self.path)) != seen:
+                return False
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
         for n in range(MAX_BACKUPS):
             dest = self.path + (".corrupt" if n == 0 else f".corrupt.{n}")
             if os.path.lexists(dest):
@@ -160,8 +235,8 @@ class ProfileStore:
                 os.rename(self.path, dest)
                 return True
             except OSError:
-                return False
-        return False  # every backup slot is taken: keep the file, block writes
+                return None
+        return None  # every backup slot is taken: keep the file, block writes
 
     @staticmethod
     def _history_entry(item: Any) -> dict | None:
@@ -218,21 +293,6 @@ class ProfileStore:
             if len(out) >= limit:
                 break
         return out
-
-    @contextlib.contextmanager
-    def _file_lock(self):
-        fd = -1
-        try:
-            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
-            fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except OSError:
-            pass  # no lock possible: the write below fails the same way and is reported
-        try:
-            yield
-        finally:
-            if fd >= 0:
-                os.close(fd)  # releases the lock
 
     def save(self) -> None:
         try:

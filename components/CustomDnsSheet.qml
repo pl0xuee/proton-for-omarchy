@@ -32,8 +32,11 @@ Item {
 
   function t(key, fallback) { return tr ? tr.t(key, fallback) : fallback }
 
+  // One change at a time (see SplitTunnelingSheet.apply).
   function apply(enabled, list) {
+    if (!host || host.isBusy("custom_dns")) return false
     host.applySetting("custom_dns", { enabled: enabled, ips: list })
+    return true
   }
 
   function addEntry() {
@@ -43,7 +46,7 @@ Item {
     for (var i = 0; i < entries.length; i++) if (entries[i].ip === v) { fieldError = t("split.alreadyAdded", "Already in the list"); return }
     if (entries.length >= 10) { fieldError = t("dns.tooMany", "Up to 10 DNS servers"); return }
     fieldError = ""
-    apply(enabled_, entries.concat([{ ip: v, enabled: true }]))
+    if (!apply(enabled_, entries.concat([{ ip: v, enabled: true }]))) return  // the typed address stays
     dnsField.text = ""
   }
 
@@ -56,7 +59,7 @@ Item {
   function reorder(dy) {
     var key = cursorModel.currentId
     if (key.indexOf("dns:") !== 0) return false
-    if (host && host.busyKey === "custom_dns") return true  // wait for the last change to land
+    if (host && host.isBusy("custom_dns")) return true  // wait for the last change to land
     var i = Number(key.substring(4))
     var j = i + dy
     if (j < 0 || j >= entries.length) return true
@@ -158,7 +161,7 @@ Item {
         onActivated: root.activateKey("enabled")
         trailing: ToggleSwitch {
           checked: root.enabled_
-          busy: root.host && root.host.busyKey === "custom_dns"
+          busy: !!root.host && root.host.isBusy("custom_dns")
           cursorRing: false
           foreground: root.theme.text
           onToggled: root.activateKey("enabled")

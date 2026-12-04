@@ -74,6 +74,9 @@ Item {
   // Optimistic connect/disconnect: "" follows reality, otherwise the state the
   // user just asked for so the switch throws instantly.
   property string _desired: ""
+  // Server the connection was on when a connect to another target began. Until the
+  // tunnel leaves it, "connected" is the old connection, not the one asked for.
+  property string _switchFrom: ""
   property string pendingLabel: ""
   property bool switching: false   // "Switch to fastest" in flight (loads refresh + reconnect)
   // Bumped by every connection action (connect, disconnect, cancel, reconnect, sign
@@ -250,6 +253,11 @@ Item {
       fido2Prompt = ""
     } else if (auth.twofaPending) {
       authStep = "2fa"
+    } else if (authStep === "2fa") {
+      // The backend has no sign-in waiting for a code (it restarted): start over.
+      authStep = "credentials"
+      fido2Running = false
+      fido2Prompt = ""
     }
     snapshotLoaded = true
     _maybeStartupConnect()
@@ -269,7 +277,9 @@ Item {
     requiresReconnect = st.requiresReconnectFlags || []
     if (realState !== "connected") traffic = null
     // Optimistic intent is satisfied (or overruled by an error).
-    if (_desired === realState || realState === "error") _desired = ""
+    var stillOld = _desired === "connected" && _switchFrom !== "" && !!server && String(server.name || "") === _switchFrom
+    if ((_desired === realState && !stillOld) || realState === "error") _desired = ""
+    if (realState !== "connected" || _desired === "") _switchFrom = ""
     if (_desired === "connected" && prev === "connecting" && realState === "disconnected") _desired = ""
     if (snapshotLoaded && prev !== realState) _notifyTransition(prev, realState)
   }
@@ -298,7 +308,7 @@ Item {
     if (a.status === "ok") { authError = ""; authStep = "credentials" }
     else if (a.status === "error") {
       authError = Model.sanitizeText(a.message || "")
-      if (a.code === "session_expired") authStep = "credentials"
+      if (a.code === "session_expired" || a.code === "no_2fa") authStep = "credentials"
     }
   }
 
@@ -342,6 +352,7 @@ Item {
     if (!loggedIn) { if (done) done(false, { code: "not_logged_in" }); return }
     if (!waitForNetwork) _cancelStartupConnect()  // the user took over
     var serial = ++intentSerial
+    _switchFrom = realState === "connected" && server ? String(server.name || "") : ""
     _desired = "connected"
     pendingLabel = label || ""
     actionError = ""
@@ -354,17 +365,22 @@ Item {
     // Waiting for the network can take up to a minute before connecting starts.
     request("connect", params, function(ok, data, error) {
       var latest = serial === intentSerial  // otherwise a newer action owns the UI state
-      if (latest) pendingLabel = ""
-      if (ok) { if (done) done(true, null); return }
+      if (latest) { pendingLabel = ""; _switchFrom = "" }
+      // Done (possibly on the same server, with no state change to clear the intent).
+      if (ok) { if (latest) _desired = ""; if (done) done(true, null); return }
       var code = error ? String(error.code || "") : ""
-      if (latest && code !== "cancelled") _desired = ""
+      // Even "cancelled" ends it: a newer action would have made this reply stale, so
+      // here the bridge itself stopped (restart, shutdown) and nothing is connecting.
+      if (latest) _desired = ""
       // Gave up waiting: make sure the backend drops it too, so it cannot connect later.
       if (code === "timeout" && latest) request("cancel_connect", {}, null, 30000)
       if (done && done(false, error)) return
       if (code === "cancelled") return
       if (code === "upgrade_required") offerUpgrade(Model.sanitizeText(error.message || "", 120))
       else _actionFailed(error)
-    }, waitForNetwork ? 150000 : 90000)
+      // The clock includes time queued behind other backend work (a server refresh,
+      // a settings change), so it leaves room for that on top of the connect itself.
+    }, waitForNetwork ? 210000 : 150000)
   }
 
   // ------------------------------------------------- connect on startup
@@ -440,7 +456,9 @@ Item {
         Qt.callLater(_startupConnectNow, gen)
         return true
       }
-      var fatal = /^(upgrade_required|not_found|no_server|maintenance|not_logged_in|cancelled)$/.test(code)
+      // "cancelled" while this attempt is still current means the backend restarted
+      // under it (user actions bump _startupGen above), so it is retried like a network error.
+      var fatal = /^(upgrade_required|not_found|no_server|maintenance|not_logged_in)$/.test(code)
       if (!fatal && _startupAttempts < 4) { startupRetry.restart(); return true }
       if (code !== "cancelled")
         notify(strings.t("notify.startupFailed", "Proton VPN could not connect at login"),
@@ -469,20 +487,22 @@ Item {
     _cancelStartupConnect()
     var serial = ++intentSerial
     _desired = "disconnected"
+    pendingLabel = ""
     actionError = ""
     request("disconnect", {}, function(ok, data, error) {
       // Done either way: follow the real state again, so a stale "disconnected"
       // intent can never pin the UI on "disconnecting".
       if (serial === intentSerial) _desired = ""
       if (!ok) _actionFailed(error)
-    }, 30000)
+    }, 60000)  // may wait behind a settings change or server refresh
   }
 
   function cancelConnect() {
     _cancelStartupConnect()
     var serial = ++intentSerial
     _desired = "disconnected"
-    request("cancel_connect", {}, function() { if (serial === intentSerial) _desired = "" }, 30000)
+    pendingLabel = ""
+    request("cancel_connect", {}, function() { if (serial === intentSerial) _desired = "" }, 60000)
   }
 
   function toggleConnection() {
@@ -497,6 +517,7 @@ Item {
     _cancelStartupConnect()
     var serial = ++intentSerial
     _desired = "connected"
+    pendingLabel = ""  // reconnects to the current server, not one picked earlier
     request("reconnect", {}, function(ok, data, error) {
       if (ok || serial !== intentSerial) return
       _desired = ""
@@ -536,7 +557,10 @@ Item {
   function listApps(query, callback) { request("list_apps", { query: query || "" }, callback, 10000) }
 
   function toggleFavorite(label, target, detail, callback) {
-    request("toggle_favorite", { label: label || "", target: target, detail: detail || "" }, function(ok, data, error) {
+    // Sends the state the user is asking for (from what they see), so a change made
+    // elsewhere meanwhile never turns this click into the opposite.
+    request("toggle_favorite", { label: label || "", target: target, detail: detail || "",
+                                 pinned: !isFavorite(target) }, function(ok, data, error) {
       if (!ok) _actionFailed(error)
       if (callback) callback(ok, data, error)
     })
@@ -603,7 +627,7 @@ Item {
       authBusy = false
       if (!ok) {
         authError = Model.sanitizeText(error ? error.message : "")
-        if (error && error.code === "session_expired") authStep = "credentials"
+        if (error && (error.code === "session_expired" || error.code === "no_2fa")) authStep = "credentials"
       }
     }, 60000)
   }
@@ -613,7 +637,12 @@ Item {
     fido2Running = true
     fido2Prompt = "insert"
     request("auth_2fa_fido2_start", {}, function(ok, data, error) {
-      if (!ok) { fido2Running = false; fido2Prompt = ""; authError = Model.sanitizeText(error ? error.message : "") }
+      if (!ok) {
+        fido2Running = false
+        fido2Prompt = ""
+        authError = Model.sanitizeText(error ? error.message : "")
+        if (error && (error.code === "session_expired" || error.code === "no_2fa")) authStep = "credentials"
+      }
     }, 20000)
   }
 
@@ -640,6 +669,7 @@ Item {
     _cancelStartupConnect()  // signing out ends connect-at-login now, not after the reply
     ++intentSerial
     _desired = ""
+    pendingLabel = ""
     request("auth_logout", {}, function(ok, data, error) {
       _loggingOut = false
       if (!ok) _actionFailed(error)
@@ -770,6 +800,9 @@ Item {
       root.bridgeRunning = running
       if (running) return
       root.bridgeReady = false
+      // A security-key sign-in reports back by event; the new backend will not.
+      root.fido2Running = false
+      root.fido2Prompt = ""
       root._failAllPending(strings.t("error.bridgeDown", "Backend is not running"))
       if (!root.active) return
       var lived = Date.now() - root.bridgeStartedAt

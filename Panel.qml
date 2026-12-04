@@ -18,6 +18,11 @@ Panel {
 
   // Injected by the shell when it hands the widget its own service.
   property var service: null
+  // Injected by the bar (see Ui/BarWidget.qml): which edge stays put, and whether
+  // a fullscreen window covers the bar (then the busy pulse pauses).
+  property string fixedEdge: "center"
+  property bool underFullscreen: false
+  readonly property bool acceptsUnderFullscreen: true
 
   // ---------------------------------------------------------- service
 
@@ -284,7 +289,7 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     // A vertical bar has no room beside the icon (the built-in battery drops its label the same way).
-    labelText: root.showCountry && !root.vertical && root.svc && root.svc.connected && root.svc.server ? String(root.svc.server.country || "") : ""
+    labelText: root.showCountry && !button.vertical && root.svc && root.svc.connected && root.svc.server ? String(root.svc.server.country || "") : ""
     tooltipText: root.svc ? root.svc.tooltipText : ""
     iconComponent: Component {
       Item {
@@ -297,6 +302,7 @@ Panel {
           badgeColor: root.bar ? root.bar.urgent : Commons.Color.urgent
           connected: root.svc ? root.svc.connected : false
           busy: root.svc ? root.svc.busy : false
+          paused: root.underFullscreen
           warning: root.hasProblem
         }
       }

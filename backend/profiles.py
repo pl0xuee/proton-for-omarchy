@@ -31,6 +31,7 @@ LOCK_TIMEOUT = 5.0  # seconds to wait for another bridge's change to finish
 MAX_BACKUPS = 5  # .corrupt, .corrupt.1 ... .corrupt.4
 _VERSION_RE = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$")
 _COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+_TEMP_PREFIX, _TEMP_SUFFIX = ".proton-for-omarchy-", ".tmp"
 
 
 def _safe_ts(value: Any) -> int:
@@ -95,34 +96,59 @@ def _identity(info: os.stat_result) -> tuple:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _mutation(fn):
+def _mutation(fn=None, *, before_load=None):
     """Run a change under the file lock, starting from what is on disk now.
 
     A change only runs on state that was actually read: without the lock, or when
     the file exists but could not be read (or is from a newer release, or is a
     rejected file that could not be moved aside), it fails and nothing is changed.
     The empty lists that stand in for such a file are never treated as the saved
-    state, neither to write from nor as proof that something is already gone."""
-    @functools.wraps(fn)
-    def wrapper(self, *args, **kwargs):
-        try:
-            fd = self._acquire_lock()
-        except OSError as exc:
-            raise ProtocolError("save_failed", "Could not save favorites") from exc
-        try:
-            self.load()
-            if self.unreadable:
-                raise ProtocolError("state_unreadable", "Could not read the saved favorites, so nothing was changed")
-            return fn(self, *args, **kwargs)
-        finally:
-            os.close(fd)  # releases the lock
-    return wrapper
+    state, neither to write from nor as proof that something is already gone.
+    `before_load` runs under the lock ahead of the read."""
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            try:
+                fd = self._acquire_lock()
+            except OSError as exc:
+                raise ProtocolError("save_failed", "Could not save favorites") from exc
+            try:
+                if before_load is not None:
+                    before_load(self)
+                self.load()
+                if self.unreadable:
+                    raise ProtocolError("state_unreadable", "Could not read the saved favorites, so nothing was changed")
+                return fn(self, *args, **kwargs)
+            finally:
+                os.close(fd)  # releases the lock
+        return wrapper
+    return decorate(fn) if fn is not None else decorate
+
+
+class _Replaced(OSError):
+    """The state file was swapped for a new one while it was being opened."""
+
+
+def _fsync_dir(directory: str) -> None:
+    """Make renames and deletions in `directory` survive a power loss (best effort:
+    some filesystems cannot sync a directory)."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 class ProfileStore:
     @classmethod
     def unavailable(cls, path: str) -> "ProfileStore":
-        """An empty store that never writes, for when the store cannot be built."""
+        """An empty store for when the store cannot be built. It refuses every change
+        until a later locked read of the file succeeds (see _mutation)."""
         store = cls.__new__(cls)
         store._init_fields(path)
         store.unreadable = True
@@ -207,7 +233,7 @@ class ProfileStore:
                 raise ValueError("not a small regular file")
             with open(self.path, "r", encoding="utf-8") as fh:
                 if _identity(os.fstat(fh.fileno())) != seen:
-                    raise OSError("state file changed while opening it")
+                    raise _Replaced("state file changed while opening it")
                 raw = json.load(fh)
             if not isinstance(raw, dict):
                 raise ValueError("not a JSON object")
@@ -229,16 +255,26 @@ class ProfileStore:
                 # a new version): read that version instead of moving it.
                 return self.load(set_aside, _attempt + 1)
             self.unreadable = moved is not True
+            if self.unreadable:
+                return  # still the only copy: keep showing the last good read
             raw = {}
+        except _Replaced:
+            # Another writer replaced it mid-open (a harmless atomic save): read the new one.
+            if _attempt < 2:
+                return self.load(set_aside, _attempt + 1)
+            self.unreadable = True
+            return
         except OSError:
             # Unreadable right now (permissions, I/O): leave the file alone and
-            # refuse to write over it until a later read succeeds.
+            # refuse to write over it until a later read succeeds. Memory keeps the
+            # last good read, so the panel does not show the user's favorites as
+            # gone (and a stale "not pinned" never leads to a wrong toggle).
             self.unreadable = True
-            raw = {}
+            return
         self.favorites = self._sanitize_list(raw.get("favorites"), MAX_FAVORITES)
         self.recents = self._sanitize_list(raw.get("recents"), MAX_RECENTS)
         dismissed = raw.get("dismissedUpdate")
-        self.dismissed_update = dismissed if isinstance(dismissed, str) and _VERSION_RE.match(dismissed) else ""
+        self.dismissed_update = dismissed if isinstance(dismissed, str) and _VERSION_RE.fullmatch(dismissed) else ""
         self.history = self._sanitize_history(raw.get("history"))
 
     def _set_aside(self, seen: tuple | None) -> bool | None:
@@ -278,6 +314,31 @@ class ProfileStore:
                 continue
             except OSError as exc:
                 raise ProtocolError("save_failed", "Could not delete an old backup of the history") from exc
+        _fsync_dir(os.path.dirname(self.path))
+
+    def _remove_stale_temp_files(self) -> None:
+        """Delete temp files a crashed save left behind (they hold a full copy of the
+        state). Only ones older than a minute: a save in progress is never touched."""
+        directory = os.path.dirname(self.path)
+        try:
+            names = os.listdir(directory)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ProtocolError("save_failed", "Could not delete an old copy of the history") from exc
+        now = time.time()
+        for name in names:
+            if not (name.startswith(_TEMP_PREFIX) and name.endswith(_TEMP_SUFFIX)):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                info = os.lstat(path)
+                if stat.S_ISREG(info.st_mode) and now - info.st_mtime > 60:
+                    os.unlink(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ProtocolError("save_failed", "Could not delete an old copy of the history") from exc
 
     @staticmethod
     def _history_entry(item: Any) -> dict | None:
@@ -361,7 +422,7 @@ class ProfileStore:
                               "recents": self.recents, "dismissedUpdate": self.dismissed_update,
                               "history": self.history},
                              indent=1, ensure_ascii=False)
-        fd, tmp = tempfile.mkstemp(prefix=".proton-for-omarchy-", suffix=".tmp", dir=directory)
+        fd, tmp = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX, dir=directory)
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -375,6 +436,7 @@ class ProfileStore:
             except OSError:
                 pass
             raise
+        _fsync_dir(directory)  # the rename itself must survive a power loss too
 
     # --- operations --------------------------------------------------------
 
@@ -386,7 +448,10 @@ class ProfileStore:
         return any(f["key"] == key for f in self.favorites)
 
     @_mutation
-    def toggle_favorite(self, label: str, target_params: dict, detail: str = "") -> bool:
+    def toggle_favorite(self, label: str, target_params: dict, detail: str = "",
+                        pinned: bool | None = None) -> bool:
+        """Pin or unpin. With `pinned`, the result is that state whatever is on disk
+        (repeating it is harmless); without it, the saved state flips."""
         target = connect_target(target_params)
         target.pop("avoidCurrent", None)  # a one-off switch hint, never part of a saved target
         if target["targetType"] == "profile":
@@ -394,8 +459,12 @@ class ProfileStore:
         key = target_key(target)
         for i, fav in enumerate(self.favorites):
             if fav["key"] == key:
+                if pinned is True:
+                    return True  # already pinned (by another panel, or a stale view)
                 self._commit(self.favorites[:i] + self.favorites[i + 1:])
                 return False
+        if pinned is False:
+            return False  # already not pinned
         if len(self.favorites) >= MAX_FAVORITES:
             raise ProtocolError("limit", "Favorites are full (50)")
         self._commit(self.favorites + [{"id": key_to_id(key), "key": key, "label": clean_text(label or key, 80),
@@ -409,7 +478,10 @@ class ProfileStore:
         line shown under the name, so it stays right after a rename."""
         if not isinstance(profile, dict):
             raise ProtocolError("bad_param", "profile must be an object")
-        target = connect_target(profile.get("target") or {})
+        raw_target = profile.get("target") or {}
+        if not isinstance(raw_target, dict):
+            raise ProtocolError("bad_param", "target must be an object")
+        target = connect_target(raw_target)
         target.pop("avoidCurrent", None)
         if target["targetType"] == "profile":
             raise ProtocolError("bad_param", "Cannot nest profiles")
@@ -446,7 +518,7 @@ class ProfileStore:
 
     @_mutation
     def dismiss_update(self, version: str) -> None:
-        if not _VERSION_RE.match(version):
+        if not isinstance(version, str) or not _VERSION_RE.fullmatch(version):
             raise ProtocolError("bad_param", "Invalid version")
         previous = self.dismissed_update
         self.dismissed_update = version
@@ -461,21 +533,28 @@ class ProfileStore:
         entry = self._history_entry(session)
         if entry is None:
             return
+        if any(h["server"] == entry["server"] and h["start"] == entry["start"] for h in self.history):
+            return  # another bridge (overlapping during a reload) already saved this session
         previous = self.history
         self.history = [entry] + self.history[:MAX_HISTORY - 1]
         try:
             self.save()
         except ProtocolError:
             self.history = previous
+            raise
 
-    @_mutation
+    @_mutation(before_load=lambda store: store._remove_backups())
     def clear_history(self) -> None:
         # Runs on a fresh, confirmed read (see _mutation), so entries another bridge
         # saved are cleared too. Done without writing only when there is no state
         # file at all; otherwise the file is rewritten without history, which also
         # removes raw entries the sanitizer had dropped from memory.
-        # Backups of rejected files can hold old history too; they go first.
+        # Backups of rejected files can hold old history too; they went first (before
+        # the read, which may need a free backup slot to set a damaged file aside),
+        # and so do temp files a crashed save left behind. The read itself may have
+        # just moved a damaged state file aside, and that copy can hold history too.
         self._remove_backups()
+        self._remove_stale_temp_files()
         if not self.on_disk:
             self.history = []
             self.history_clear_pending = False
@@ -500,11 +579,13 @@ class ProfileStore:
         if target.get("targetType") in ("profile", "fastest", "random"):
             return
         key = target_key(target)
-        self.recents = [r for r in self.recents if r["key"] != key]
-        self.recents.insert(0, {"id": key_to_id(key), "key": key, "label": clean_text(label or key, 80),
-                                "detail": clean_text(detail, 120), "target": target, "ts": int(time.time())})
-        del self.recents[MAX_RECENTS:]
+        previous = self.recents
+        recents = [r for r in self.recents if r["key"] != key]
+        recents.insert(0, {"id": key_to_id(key), "key": key, "label": clean_text(label or key, 80),
+                           "detail": clean_text(detail, 120), "target": target, "ts": int(time.time())})
+        self.recents = recents[:MAX_RECENTS]
         try:
             self.save()
         except ProtocolError:
-            pass
+            self.recents = previous  # memory matches the disk
+            raise

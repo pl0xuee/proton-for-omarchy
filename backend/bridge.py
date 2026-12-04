@@ -25,7 +25,7 @@ from protocol import ProtocolError  # noqa: E402
 log = protocol.install_redacting_logger()
 
 # Commands that change VPN/account/settings state run one at a time.
-SERIALIZED = {"connect", "disconnect", "reconnect", "set_setting", "auth_login", "auth_2fa_totp",
+SERIALIZED = {"connect", "disconnect", "reconnect", "cancel_connect", "set_setting", "auth_login", "auth_2fa_totp",
               "auth_2fa_fido2_start", "auth_logout", "auth_refresh_account", "refresh_servers"}
 # Commands that state what the connection should be. Each one replaces every
 # earlier intent: an in-flight connect is aborted and a queued one is dropped.
@@ -57,7 +57,7 @@ class Bridge:
             self.profiles = ProfileStore()
         except Exception:  # noqa: BLE001 - a bad state file must never stop the bridge
             log.warning("state file unreadable; starting with empty favorites")
-            self.profiles = ProfileStore.unavailable(default_state_path())  # never writes
+            self.profiles = ProfileStore.unavailable(default_state_path())  # refuses changes until a read succeeds
         from proton_client import ProtonClient  # noqa: PLC0415 - imports only stdlib + local modules
         self.client = ProtonClient(self.emit, self.profiles)
         self.tasks: set[asyncio.Task] = set()
@@ -121,7 +121,8 @@ class Bridge:
         except Exception as exc:  # noqa: BLE001 - the bridge must survive any single request
             log.exception("command failed")
             if req_id:
-                self.write(protocol.error_reply(req_id, "internal", protocol.scrub_text(str(exc)) or "Internal error"))
+                # Details go to the (redacted) log only: exception text can carry file paths.
+                self.write(protocol.error_reply(req_id, "internal", "Internal error"))
 
     async def dispatch(self, cmd: str, p: dict):
         c = self.client
@@ -191,8 +192,11 @@ class Bridge:
             target = p.get("target")
             if not isinstance(target, dict):
                 raise ProtocolError("bad_param", "target must be an object")
+            want = p.get("pinned")
+            if want is not None and not isinstance(want, bool):
+                raise ProtocolError("bad_param", "Parameter 'pinned' must be a boolean")
             pinned = self.profiles.toggle_favorite(protocol.get_str(p, "label", max_len=120), target,
-                                                   protocol.get_str(p, "detail", max_len=120))
+                                                   protocol.get_str(p, "detail", max_len=120), want)
             self.emit("profiles", self.profiles.snapshot())
             return {"pinned": pinned}
         if cmd == "auth_login":

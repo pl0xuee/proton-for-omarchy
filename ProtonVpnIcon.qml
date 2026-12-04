@@ -18,6 +18,7 @@ Item {
   property color badgeColor: Commons.Color.urgent
   property bool connected: false
   property bool busy: false
+  property bool paused: false  // nothing animates under a fullscreen window
   property bool warning: false
 
   width: iconSize
@@ -67,7 +68,7 @@ Item {
     }
 
     SequentialAnimation on opacity {
-      running: root.busy && !Style.reduceMotion
+      running: root.busy && !root.paused && !Style.reduceMotion
       loops: Animation.Infinite
       onRunningChanged: if (!running) shield.opacity = 1.0
       NumberAnimation { to: 0.35; duration: Style.duration(520); easing.type: Easing.InOutQuad }

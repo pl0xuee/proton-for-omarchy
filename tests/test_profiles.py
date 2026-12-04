@@ -212,6 +212,76 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertEqual(store.snapshot()["historyClearPending"], False)
         self.assertEqual(store.snapshot()["favorites"], [])
 
+    def test_failed_read_keeps_last_state_and_pin_is_not_inverted(self):
+        from unittest import mock
+        store = ProfileStore(self.path)
+        target = {"targetType": "country", "country": "NL"}
+        store.toggle_favorite("NL", target)
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            with self.assertRaises(ProtocolError):
+                store.add_recent("x", {"targetType": "country", "country": "SE"})
+        self.assertEqual(len(store.favorites), 1)  # still shown, not wiped by the failed read
+        self.assertTrue(store.toggle_favorite("NL", target, pinned=True))  # stale "pin" click: stays pinned
+        self.assertEqual(len(ProfileStore(self.path).favorites), 1)
+        self.assertFalse(store.toggle_favorite("NL", target, pinned=False))
+        self.assertFalse(store.toggle_favorite("NL", target, pinned=False))  # repeating it is harmless
+        self.assertEqual(ProfileStore(self.path).favorites, [])
+
+    def test_clear_history_works_when_every_backup_slot_is_taken(self):
+        store = ProfileStore(self.path)
+        store.add_history({"server": "CH#1", "start": 1700000000, "end": 1700000100})
+        for n in range(5):
+            with open(self.path + (".corrupt" if n == 0 else f".corrupt.{n}"), "w") as fh:
+                fh.write('{"history": [{"server": "OLD"')
+        with open(self.path, "w") as fh:
+            fh.write('{"history": [{"server": "OLD", "start": 1')  # damaged, still holds history
+        store.clear_history()
+        names = sorted(os.listdir(os.path.dirname(self.path)))
+        self.assertNotIn("state.json.corrupt.1", names)
+        self.assertEqual(ProfileStore(self.path).history, [])
+        for name in names:  # what remains holds no history
+            with open(os.path.join(os.path.dirname(self.path), name)) as fh:
+                self.assertNotIn("OLD", fh.read())
+
+    def test_clear_history_removes_stale_temp_files_only(self):
+        store = ProfileStore(self.path)
+        store.add_history({"server": "CH#1", "start": 1700000000, "end": 1700000100})
+        folder = os.path.dirname(self.path)
+        old = os.path.join(folder, ".proton-for-omarchy-abc.tmp")
+        fresh = os.path.join(folder, ".proton-for-omarchy-def.tmp")
+        other = os.path.join(folder, "notes.tmp")
+        for f in (old, fresh, other):
+            with open(f, "w") as fh:
+                fh.write("{}")
+        os.utime(old, (1, 1))
+        store.clear_history()
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(fresh))  # may be a save in progress
+        self.assertTrue(os.path.exists(other))
+
+    def test_history_not_duplicated_by_two_bridges(self):
+        a, b = ProfileStore(self.path), ProfileStore(self.path)
+        session = {"server": "CH#1", "start": 1700000000, "end": 1700000100}
+        a.add_history(dict(session))
+        b.add_history(dict(session, end=1700000101))
+        self.assertEqual(len(ProfileStore(self.path).history), 1)
+
+    def test_failed_recent_save_leaves_memory_matching_disk(self):
+        from unittest import mock
+        store = ProfileStore(self.path)
+        with mock.patch.object(ProfileStore, "_write", side_effect=OSError("disk full")):
+            with self.assertRaises(ProtocolError):
+                store.add_recent("SE", {"targetType": "country", "country": "SE", "features": []})
+        self.assertEqual(store.recents, [])
+
+    def test_version_and_target_validation(self):
+        store = ProfileStore(self.path)
+        with self.assertRaises(ProtocolError):
+            store.dismiss_update("1.2.3\n")
+        with self.assertRaises(ProtocolError) as ctx:
+            store.save_profile({"name": "x", "target": [1]})
+        self.assertEqual(ctx.exception.code, "bad_param")
+
     def test_invalid_entries_dropped(self):
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, "w") as fh:

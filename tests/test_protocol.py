@@ -11,6 +11,15 @@ from protocol import ProtocolError  # noqa: E402
 
 
 class ParseLineTests(unittest.TestCase):
+    def test_scrub_hides_home_directory(self):
+        home = os.path.expanduser("~")
+        self.assertEqual(protocol.scrub_text(f"Permission denied: '{home}/.cache/x'"), "Permission denied: '~/.cache/x'")
+
+    def test_cancel_connect_runs_under_the_bridge_lock(self):
+        import bridge
+        self.assertIn("cancel_connect", bridge.SERIALIZED)
+        self.assertIn("cancel_connect", bridge.INTENT)
+
     def test_valid_request(self):
         msg = protocol.parse_line('{"id":"7","cmd":"connect","params":{"targetType":"fastest"}}')
         self.assertEqual(msg, {"id": "7", "cmd": "connect", "params": {"targetType": "fastest"}})

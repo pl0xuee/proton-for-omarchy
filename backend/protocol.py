@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import logging
 import re
 from typing import Any
@@ -23,8 +24,8 @@ REDACTED = "«redacted»"
 COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 SERVER_RE = re.compile(r"^[A-Za-z0-9#._-]{1,64}$")
 CITY_RE = re.compile(r"^[^\x00-\x1f\x7f<>]{1,96}$")
-PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 TARGET_TYPES = ("fastest", "random", "country", "city", "server", "secure_core", "profile", "feature")
 FEATURES = ("all", "secure_core", "p2p", "tor", "streaming", "free")
@@ -74,9 +75,19 @@ _SECRET_INLINE = re.compile(
 )
 
 
+def _home_dir() -> str:
+    home = os.path.expanduser("~")
+    return home if home not in ("", "/", "~") else ""
+
+
 def scrub_text(text: str) -> str:
-    """Redact `key=value` / `"key": "value"` secret fragments inside free text."""
-    return _SECRET_INLINE.sub(lambda m: m.group(1) + REDACTED, str(text))
+    """Redact `key=value` / `"key": "value"` secret fragments inside free text, and
+    show the home directory as `~` (it names the user)."""
+    text = _SECRET_INLINE.sub(lambda m: m.group(1) + REDACTED, str(text))
+    home = _home_dir()
+    if home:
+        text = text.replace(home.rstrip("/"), "~")
+    return text
 
 
 class RedactingFilter(logging.Filter):

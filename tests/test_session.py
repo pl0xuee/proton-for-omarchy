@@ -104,6 +104,40 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.store.path + ".corrupt"))
         self.assertFalse(self.store.history_clear_pending)
 
+    def test_connection_with_history_off_is_never_saved(self):
+        # Off when it started, on when it ended.
+        self.client.set_history_enabled(False)
+        self.client._start_session({"name": "CH#1", "country": "CH"}, None)
+        self.client.set_history_enabled(True)
+        self.client._finish_session()
+        self.assertEqual(self.store.history, [])
+        # On when it started, turned off (and back on) while it was up.
+        self.client._start_session({"name": "CH#2", "country": "CH"}, None)
+        self.client.set_history_enabled(False)
+        self.client.set_history_enabled(True)
+        self.client._finish_session()
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+        self.client._start_session({"name": "CH#3", "country": "CH"}, None)
+        self.client._finish_session()
+        self.assertEqual([h["server"] for h in self.store.history], ["CH#3"])
+        self.assertNotIn("record", self.store.history[0])
+
+    def test_turning_history_back_on_keeps_a_failed_deletion_pending(self):
+        from unittest import mock
+        self.client._start_session({"name": "CH#1", "country": "CH"}, None)
+        self.client._finish_session()
+        with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
+            with self.assertRaises(ProtocolError):
+                self.client.set_history_enabled(False)
+            self.client.set_history_enabled(True)
+            self.assertTrue(self.store.history_clear_pending)  # not silently dropped
+            self.client._start_session({"name": "CH#2", "country": "CH"}, None)
+            self.client._finish_session()  # not recorded while the deletion is outstanding
+        self.client._start_session({"name": "CH#3", "country": "CH"}, None)
+        self.client._finish_session()  # retries the deletion first, then records
+        self.assertFalse(self.store.history_clear_pending)
+        self.assertEqual([h["server"] for h in ProfileStore(self.store.path).history], ["CH#3"])
+
     def test_session_marker_round_trip(self):
         import proton_client
         old = os.environ.get("XDG_RUNTIME_DIR")

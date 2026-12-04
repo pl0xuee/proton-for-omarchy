@@ -36,15 +36,19 @@ Item {
 
   function t(key, fallback) { return tr ? tr.t(key, fallback) : fallback }
 
+  // Each change is built from the saved list, so one at a time: a second edit made
+  // before the first lands would be built without it and undo it.
   function apply(patch) {
+    if (!host || host.isBusy("split_tunneling")) return false
     host.applySetting("split_tunneling", Object.assign({ mode: mode }, patch))
+    return true
   }
 
   function addApp(path) {
     var p = String(path || "").trim()
     if (p === "") return
     for (var i = 0; i < apps.length; i++) if (apps[i] === p) { svc.showToast(t("split.alreadyAdded", "Already in the list")); return }
-    apply({ apps: apps.concat([p]) })
+    if (!apply({ apps: apps.concat([p]) })) return
     appField.text = ""
     appResults = []
   }
@@ -64,7 +68,7 @@ Item {
     }
     for (var i = 0; i < ips.length; i++) if (ips[i] === v) { ipError = t("split.alreadyAdded", "Already in the list"); return }
     ipError = ""
-    apply({ ips: ips.concat([v]) })
+    if (!apply({ ips: ips.concat([v]) })) return  // the typed address stays in the field
     ipField.text = ""
   }
 
@@ -237,7 +241,7 @@ Item {
         onActivated: root.activateKey("enabled")
         trailing: ToggleSwitch {
           checked: root.enabled_
-          busy: root.host && root.host.busyKey === "split_tunneling"
+          busy: !!root.host && root.host.isBusy("split_tunneling")
           cursorRing: false
           foreground: root.theme.text
           onToggled: root.activateKey("enabled")

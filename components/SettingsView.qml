@@ -35,7 +35,15 @@ Item {
 
   // Inline status notes per setting ("Live", "Reconnect to apply", errors).
   property var notes: ({})
-  property string busyKey: ""
+  // Settings with a change in flight (key -> count): several can be saving at once.
+  property var _busy: ({})
+  function isBusy(key) { return (_busy[key] || 0) > 0 }
+  function _markBusy(key, delta) {
+    var b = Object.assign({}, _busy)
+    b[key] = Math.max(0, (b[key] || 0) + delta)
+    if (b[key] === 0) delete b[key]
+    _busy = b
+  }
 
   implicitHeight: Math.min(sheet === "" ? column.implicitHeight : activeSheet.implicitHeight, maxHeight)
 
@@ -83,9 +91,9 @@ Item {
   function applySetting(key, value, opts, done) {
     if (!svc) return
     opts = opts || {}
-    busyKey = key
+    _markBusy(key, 1)
     svc.setSetting(key, value, opts, function(ok, data, error) {
-      root.busyKey = ""
+      root._markBusy(key, -1)
       if (ok) {
         if (data && data.requiresReconnect) root.setNote(key, root.t("settings.reconnectToApply", "Reconnect to apply"), 0)
         else if (data && data.appliedLive) root.setNote(key, root.t("settings.live", "Live"), 2500)
@@ -651,7 +659,7 @@ Item {
     onActivated: root.activateKey(key)
     trailing: ToggleSwitch {
       checked: toggleRow.checked
-      busy: root.busyKey === toggleRow.key
+      busy: root.isBusy(toggleRow.key)
       cursorRing: false
       foreground: root.theme.text
       enabled: !toggleRow.locked

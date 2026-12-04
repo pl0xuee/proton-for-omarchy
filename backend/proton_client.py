@@ -245,7 +245,7 @@ class ProtonClient:
             from proton.session import exceptions as session_exc  # noqa: PLC0415
             from proton.vpn.session import exceptions as vpn_session_exc  # noqa: PLC0415
         except Exception as exc:  # noqa: BLE001 - missing/broken dependency is reported, not fatal
-            self.import_error = clean_text(f"Proton VPN libraries unavailable: {exc}", 240)
+            self.import_error = clean_text(scrub_text(f"Proton VPN libraries unavailable: {exc}"), 240)
             log.warning("%s", self.import_error)
             return
         self.mods = {
@@ -306,7 +306,9 @@ class ProtonClient:
             fetch = refresher.get_up_to_date_server_list()
             # At login the network may still be coming up; don't hold startup
             # (and connect-at-login) hostage to a slow fetch, use the cache.
-            server_list = await (asyncio.wait_for(fetch, SERVER_LIST_STARTUP_WAIT) if initial else fetch)
+            # Later (after sign-in) it runs under the bridge lock: bounded, so a stalled
+            # network never holds up a disconnect.
+            server_list = await asyncio.wait_for(fetch, SERVER_LIST_STARTUP_WAIT if initial else API_STEP_TIMEOUT)
             self._rebuild_index(server_list)
         except Exception as exc:  # noqa: BLE001 - offline start keeps whatever cache exists
             log.warning("server list refresh failed: %s", _error_text(exc))
@@ -659,7 +661,9 @@ class ProtonClient:
     def _start_session(self, server: dict, current: dict | None) -> None:
         self._session = {"server": server.get("name", ""), "country": server.get("country", ""),
                          "label": (current or {}).get("label") or server.get("name", ""),
-                         "start": (self.connected_since_ms // 1000) or int(time.time()), "rx": 0, "tx": 0}
+                         "start": (self.connected_since_ms // 1000) or int(time.time()), "rx": 0, "tx": 0,
+                         # Only a connection made entirely with history on is ever saved.
+                         "record": self.history_enabled}
         if self._session_task is None or self._session_task.done():
             try:
                 self._session_task = asyncio.get_running_loop().create_task(self._session_loop())
@@ -693,9 +697,13 @@ class ProtonClient:
         if self._session_task is not None:
             self._session_task.cancel()
             self._session_task = None
-        if not session or not self.history_enabled:
-            self.retry_history_clear()
+        self.retry_history_clear()
+        if not session or not session.get("record") or not self.history_enabled \
+                or self.profiles.history_clear_pending:
+            # History off at any point during this connection, or an earlier
+            # deletion is not confirmed yet: nothing new is saved.
             return
+        session.pop("record", None)
         session["end"] = int(time.time())
         try:
             self.profiles.add_history(session)
@@ -707,10 +715,15 @@ class ProtonClient:
         # Logging stops first; deleting what is saved follows and is retried until
         # it succeeds (retry_history_clear), never silently dropped.
         self.history_enabled = enabled
-        self.profiles.history_clear_pending = not enabled
         if enabled:
+            # A deletion asked for earlier still has to happen (it is not cancelled by
+            # turning history back on); until it does, nothing new is recorded.
+            self.retry_history_clear()
             self.emit("profiles", self.profiles.snapshot())
             return
+        self.profiles.history_clear_pending = True
+        if self._session:
+            self._session["record"] = False  # the connection that is up now is never saved
         try:
             self.profiles.clear_history()
         except ProtocolError as exc:
@@ -721,7 +734,7 @@ class ProtonClient:
 
     def retry_history_clear(self) -> None:
         """Finish a history deletion that failed earlier; best effort, logged."""
-        if self.history_enabled or not self.profiles.history_clear_pending:
+        if not self.profiles.history_clear_pending:
             return
         try:
             self.profiles.clear_history()
@@ -1178,8 +1191,8 @@ class ProtonClient:
             if ip in seen:
                 continue
             seen.add(ip)
-            enabled = item.get("enabled", True) if isinstance(item, dict) else True
-            entries.append(self.mods["CustomDNSEntry"].new_from_string(ip, enabled=bool(enabled)))
+            enabled = self._bool(item.get("enabled", True)) if isinstance(item, dict) else True
+            entries.append(self.mods["CustomDNSEntry"].new_from_string(ip, enabled=enabled))
         enabled = self._bool(value.get("enabled", False))
         if enabled and not entries:
             raise ProtocolError("bad_param", "Add at least one DNS server first")
@@ -1218,7 +1231,7 @@ class ProtonClient:
         if self._logged_in():
             raise ProtocolError("already_logged_in", "Already signed in")
         try:
-            result = await self.api.login(username, password)
+            result = await asyncio.wait_for(self.api.login(username, password), API_STEP_TIMEOUT)
         except Exception as exc:  # noqa: BLE001
             raise self._auth_error(exc) from exc
         finally:
@@ -1242,7 +1255,7 @@ class ProtonClient:
             raise ProtocolError("no_2fa", "Sign in again to continue")
         session_exc = self.mods["session_exc"]
         try:
-            result = await self.api.submit_2fa_code(code)
+            result = await asyncio.wait_for(self.api.submit_2fa_code(code), API_STEP_TIMEOUT)
         except session_exc.ProtonAPIAuthenticationNeeded as exc:
             self.twofa_pending = False
             raise ProtocolError("session_expired", "Too many attempts; sign in again") from exc
@@ -1357,7 +1370,9 @@ class ProtonClient:
         if self.connector.is_connection_active:
             await self.disconnect()
         try:
-            await self.api.logout()
+            await asyncio.wait_for(self.api.logout(), API_STEP_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise ProtocolError("logout_failed", "Signing out timed out; check your connection") from exc
         except Exception as exc:  # noqa: BLE001
             raise ProtocolError("logout_failed", _error_text(exc)) from exc
         self.refresher_enabled = False
@@ -1370,7 +1385,9 @@ class ProtonClient:
     async def refresh_account(self) -> dict:
         self._require_login()
         try:
-            await self.api.refresh_vpn_info()
+            await asyncio.wait_for(self.api.refresh_vpn_info(), API_STEP_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise ProtocolError("refresh_failed", "Proton did not answer in time") from exc
         except Exception as exc:  # noqa: BLE001
             raise ProtocolError("refresh_failed", _error_text(exc)) from exc
         snap = await self.snapshot()
@@ -1444,7 +1461,7 @@ class ProtonClient:
                            "hint": clean_text(hint, 160)})
 
         runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-        add("runtimeDir", bool(runtime) and os.path.isdir(runtime), runtime or "unset")
+        add("runtimeDir", bool(runtime) and os.path.isdir(runtime), "set" if runtime else "unset")
         add("protonApi", self.available, self.import_error or "Loaded",
             "" if self.available else "Install proton-vpn-cli or python-proton-vpn-api-core")
         if self.available:

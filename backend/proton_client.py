@@ -12,6 +12,7 @@ straight into the API call and the local references are dropped.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import hashlib
 import ipaddress
 import json
@@ -212,6 +213,15 @@ def _another_client_active() -> bool:
 # (its NetworkManager and WireGuard kill switches alike), routed and permanent
 # variants included: while one is there, that protection is in place.
 PROTECTION_DEVICE_PREFIXES = ("pvpnksintrf", "pvpnrouteintrf", "ipv6leakintrf")
+# Proton's connection record is a few hundred bytes; a read that catches it being
+# written is tried again a few times before ownership counts as unknown.
+RECORD_MAX_BYTES = 65536
+RECORD_SETTLE_TRIES = 10
+RECORD_SETTLE_DELAY = 0.05
+# Proton's write takes microseconds: a record still unreadable a second after it
+# was last written is no write in progress but one left broken (a client killed
+# mid-write), which Proton's own load reads as no record at all.
+RECORD_STALE_NS = 1_000_000_000
 
 
 def _boot_time() -> float | None:
@@ -272,8 +282,12 @@ class _StepGuard:
         self.kill_switch_on = False
 
     async def stand_down(self) -> bool:
-        if not self.tripped and self._other_client():
-            self.tripped = True
+        if not self.tripped:
+            seen = self._other_client()
+            if inspect.isawaitable(seen):
+                seen = await seen
+            if seen:
+                self.tripped = True
         return self.tripped
 
 
@@ -398,38 +412,56 @@ class _SharedProtections:
         it outlives a shell restart, which the plugin's memory of it does not."""
         if self._persistence is None or not _protections_in_place():
             return False
-        try:
-            record = self._persistence.load()
-        except Exception:  # noqa: BLE001 - unreadable: whose it is cannot be told, so it stays
-            return True
-        connection_id = getattr(record, "connection_id", None) if record is not None else None
-        if not (isinstance(connection_id, str) and connection_id and connection_id != _read_owned_id()):
+        record = self._broken_as_absent(self._record())
+        if record[0] == "partial":
+            return True  # being written, or unreadable: whose it is cannot be told, so it stays
+        if record[0] != "valid" or not record[1] or record[1] == _read_owned_id():
             return False
         # A record from before this boot names no connection of this boot: the
         # plugin's own, say, from a shutdown while connected, whose marker went
         # with the boot. A permanent kill switch that came back is the setting's.
         boot = _boot_time()
-        path = getattr(self._persistence, "_connection_file_path", None)
-        if boot is not None and isinstance(path, str):
-            try:
-                return os.stat(path).st_mtime >= boot
-            except OSError:
-                pass
-        return True
+        return boot is None or record[2] is None or record[2] >= boot * 1e9
 
-    def _record(self) -> tuple | None:
-        """Proton's record as (connection id, when written), or None."""
-        if self._persistence is None:
-            return None
+    def _record(self) -> tuple:
+        """Proton's record: ("absent",), ("valid", connection id, written at in
+        ns), or ("partial", written at, size) for one that cannot be read. Proton
+        writes it in place (truncate, then write), so a read can catch it empty
+        or half-written while another client saves its connection."""
+        persistence = self._persistence
+        path = getattr(persistence, "_connection_file_path", None) if persistence is not None else None
+        if not isinstance(path, str):
+            try:  # a stand-in without a file
+                record = persistence.load() if persistence is not None else None
+            except Exception:  # noqa: BLE001
+                return ("partial", None, None)
+            if record is None:
+                return ("absent",)
+            current = getattr(record, "connection_id", None)
+            return ("valid", current if isinstance(current, str) else "", None)
         try:
-            record = self._persistence.load()
-            current = getattr(record, "connection_id", None) if record is not None else None
-            if not (isinstance(current, str) and current):
-                return None
-            path = getattr(self._persistence, "_connection_file_path", None)
-            return current, (os.stat(path).st_mtime_ns if isinstance(path, str) else None)
-        except Exception:  # noqa: BLE001 - no evidence of another connection
-            return None
+            before = os.stat(path)
+        except FileNotFoundError:
+            return ("absent",)
+        except OSError:
+            return ("partial", None, None)
+        try:
+            with open(path, "rb") as fh:
+                data = json.loads(fh.read(RECORD_MAX_BYTES).decode("utf-8"))
+            after = os.stat(path)
+            current = data.get("connection_id") if isinstance(data, dict) else None
+        except (OSError, ValueError, AttributeError):
+            return ("partial", before.st_mtime_ns, before.st_size)
+        if (after.st_mtime_ns, after.st_size) != (before.st_mtime_ns, before.st_size):
+            return ("partial", after.st_mtime_ns, after.st_size)  # rewritten while read
+        # Complete, but naming no connection (""): nobody's, so no sign of another.
+        return ("valid", current if isinstance(current, str) else "", after.st_mtime_ns)
+
+    @staticmethod
+    def _broken_as_absent(record: tuple) -> tuple:
+        if record[0] == "partial" and record[1] is not None and time.time_ns() - record[1] > RECORD_STALE_NS:
+            return ("absent",)
+        return record
 
     def note(self, connection) -> None:
         """The record as it was when this connection first appeared."""
@@ -438,25 +470,48 @@ class _SharedProtections:
         self._snapshots.append((connection, self._record()))
         del self._snapshots[:-8]  # the current connection and a few before it
 
-    def superseded(self, connection) -> bool:
-        """Since this connection appeared, Proton's record was rewritten for another
-        one: another client connected (the CLI may have exited already), so the
-        record and the protections are that connection's, never this one's to
-        clean up, change or write over. A record that was already there (one left
-        from before a reboot, say) is no such sign."""
+    async def superseded(self, connection) -> bool:
+        """Since this connection appeared, Proton's record changed for another one:
+        another client connected (the CLI may have exited already), so the record
+        and the protections are that connection's, never this one's to clean up,
+        change or write over. Unless ownership is clear, the step waits for it:
+        a record being written is read again, and one that still cannot be read,
+        or that is gone while another client runs (connecting, its record not yet
+        written), counts as another connection's. A record that was already
+        there when this connection appeared (one from before a reboot) is no sign."""
         connection_id = _connection_id(connection)
-        record = self._record()
-        if not connection_id or record is None or record[0] in (connection_id, _read_owned_id()):
+        if self._persistence is None or not connection_id:
             return False
-        before = next((snap for seen, snap in self._snapshots if seen is connection), record)
-        return record != before
+        before = next((snap for seen, snap in self._snapshots if seen is connection), None)
+        for attempt in range(RECORD_SETTLE_TRIES):
+            raw = self._record()
+            if before is not None and raw == before:
+                return False
+            record = self._broken_as_absent(raw)
+            if record[0] == "valid":
+                return bool(record[1]) and record[1] not in (connection_id, _read_owned_id())
+            if record[0] == "absent":
+                # A record that named a connection has gone (or broke): a client
+                # connecting has none yet, so while one runs it may be its turn.
+                return before is not None and before[0] == "valid" and _other_client_running()
+            if attempt + 1 < RECORD_SETTLE_TRIES:
+                await asyncio.sleep(RECORD_SETTLE_DELAY)
+        return True  # still unreadable: whose connection is on record is unknown
 
-    def _unless_superseded(self, check, connection) -> Callable[[], bool]:
-        """A connection's tear-down (its state Disconnected) stands down, whoever's
-        it was and whatever ended it, once another connection is on record."""
-        if check is None:
-            return lambda: self.superseded(connection)
-        return lambda: check() or self.superseded(connection)
+    def _unless_superseded(self, check, connection) -> Callable[[], Any]:
+        """Every step for this connection stands down, whoever's it was and
+        whatever ended it, once another connection is on record. Ownership is
+        decided once per step, at its first protected call, before the step's own
+        changes to the record (its tear-down removing it) can blur it."""
+        decided: list[bool] = []
+
+        async def other_client() -> bool:
+            if check is not None and check():
+                return True
+            if not decided:
+                decided.append(await self.superseded(connection))
+            return decided[0]
+        return other_client
 
     def _another_client_involved(self) -> bool:
         if self.taking_over:  # the user's own Kill Switch change: theirs to make
@@ -706,7 +761,7 @@ class _LoginTunnelGuard:
                 if await guard.stand_down():
                     return None
                 return await original(*args, **kwargs)
-            current.remove_persistence = remove_persistence
+            _shadow(current, "remove_persistence", remove_persistence, self._undo)  # for this connect only
         registry = getattr(connector, "_registry", None)
         if registry is None or not callable(getattr(registry, "get", None)):
             return

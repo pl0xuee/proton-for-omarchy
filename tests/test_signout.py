@@ -6,6 +6,7 @@ import shutil
 import os
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -902,6 +903,117 @@ class SignOutTests(unittest.TestCase):
         self.left_behind(connection_id=theirs, device=None)
         real.disconnected_elsewhere()
         self.assertEqual(real.log, [])
+
+    def test_a_tear_down_waits_until_whose_record_it_is_can_be_told(self):
+        # Proton writes the record in place: another client saving its connection
+        # leaves it empty or half-written for a moment.
+        from unittest import mock
+        record = os.path.join(self.record_dir, "connection_persistence.json")
+        for content in ("", '{"connection_id": "aaaaaaaa-00'):
+            with self.subTest(content=content):
+                real = self.real_connector(on_record=True, owned=True)
+                with open(record, "w") as fh:
+                    fh.write(content)
+                real.log.clear()
+                with mock.patch.object(proton_client, "RECORD_SETTLE_DELAY", 0):
+                    real.disconnected_elsewhere()
+                self.assertEqual(real.log, [])  # still unreadable: left alone
+                os.unlink(record)
+        # Read again while being written: it settles on the plugin's own record.
+        real = self.real_connector(on_record=True, owned=True)
+        connection = real.connector.current_connection
+        reads = iter([("partial", 1, 0), ("valid", connection._unique_id, 2)])
+        with mock.patch.object(proton_client._SharedProtections, "_record", lambda _self: next(reads)), \
+                mock.patch.object(proton_client, "RECORD_SETTLE_DELAY", 0):
+            self.assertFalse(real.run(real.protections.superseded(connection)))
+
+    def test_a_record_gone_while_another_client_runs_is_not_the_plugins_to_clean_up(self):
+        self.left_behind(connection_id="11111111-2222-3333-4444-555555555555", device=None)
+        record = os.path.join(self.record_dir, "connection_persistence.json")
+        for client in ("running", "gone"):
+            with self.subTest(client=client):
+                real = self.real_connector(on_record=True, owned=True)
+                os.unlink(record)  # removed since: a client connecting has none yet
+                if client == "running":
+                    self.app_starts()
+                real.log.clear()
+                real.run(real.connector.disconnect())
+                real.disconnected_elsewhere()
+                if client == "running":
+                    self.assertEqual([e for e in real.log if e != "tunnel stopped"], [])
+                else:
+                    self.assertIn("kill switch off", real.log)
+                shutil.rmtree(self.proc)
+                os.makedirs(self.proc)
+                self.left_behind(connection_id="11111111-2222-3333-4444-555555555555", device=None)
+
+    def test_a_record_left_broken_never_stops_the_plugins_own_clean_up(self):
+        # A client killed mid-write leaves it empty for good: Proton's own load
+        # reads that as no record, and so does the plugin once it is not fresh.
+        record = os.path.join(self.record_dir, "connection_persistence.json")
+        for app in (False, True):
+            with self.subTest(app_open=app):
+                real = self.real_connector(on_record=True, owned=True)
+                with open(record, "w") as fh:
+                    fh.write("")
+                os.utime(record, (time.time() - 5, time.time() - 5))
+                if app:
+                    self.app_starts()  # in the tray: the record was nobody's anyway
+                real.log.clear()
+                real.run(real.connector.disconnect())
+                real.disconnected_elsewhere()
+                self.assertIn("kill switch off", real.log)
+                os.unlink(record)
+
+    def test_the_login_guards_record_step_is_undone_after_the_connect(self):
+        connection = SimpleNamespace()
+
+        async def remove_persistence():
+            return None
+        connection.remove_persistence = remove_persistence
+        guard = proton_client._LoginTunnelGuard(None)
+        guard.install(SimpleNamespace(current_connection=connection, _registry=None))
+        self.assertIsNot(connection.remove_persistence, remove_persistence)
+        guard.restore()
+        self.assertIs(connection.remove_persistence, remove_persistence)
+
+    def test_an_unreadable_record_that_was_already_there_never_stops_a_tear_down(self):
+        with open(os.path.join(self.record_dir, "connection_persistence.json"), "w") as fh:
+            fh.write("{not json")
+        real = self.real_connector(on_record=True, owned=True)
+        real.disconnected_elsewhere()
+        self.assertIn("kill switch off", real.log)
+
+    def test_a_record_rewritten_while_read_counts_as_being_written(self):
+        from unittest import mock
+        from proton.vpn.connection.persistence import ConnectionPersistence
+        self.left_behind(device=None)
+        protections = proton_client._SharedProtections()
+        protections._persistence = ConnectionPersistence(self.record_dir)
+        self.assertEqual(protections._record()[0], "valid")
+        real_stat = os.stat
+        stamps = iter([1, 2])
+
+        def stat(path, *a, **kw):
+            result = real_stat(path, *a, **kw)
+            if str(path).endswith("connection_persistence.json"):
+                return SimpleNamespace(st_mtime_ns=next(stamps), st_size=result.st_size)
+            return result
+        with mock.patch.object(proton_client.os, "stat", stat):
+            self.assertEqual(protections._record()[0], "partial")
+
+    def test_ownership_is_decided_once_per_step(self):
+        protections = proton_client._SharedProtections()
+        calls = []
+
+        async def superseded(connection):
+            calls.append(connection)
+            return False
+        protections.superseded = superseded
+        guard = proton_client._StepGuard(protections._unless_superseded(None, "conn"))
+        asyncio.run(guard.stand_down())
+        asyncio.run(guard.stand_down())
+        self.assertEqual(calls, ["conn"])
 
     def test_a_record_that_was_already_there_never_stops_a_tear_down(self):
         # Shut down while connected: the old record stays. A connect that then fails

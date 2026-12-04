@@ -18,6 +18,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import stat
 import threading
 import time
@@ -237,6 +238,7 @@ def _another_client_active() -> bool:
 PROTECTION_DEVICE_PREFIXES = ("pvpnksintrf", "pvpnrouteintrf", "ipv6leakintrf")
 # Proton's connection record is a few hundred bytes; a read that catches it being
 # written is tried again a few times before ownership counts as unknown.
+OWN_WRITE_KEY = "proton_for_omarchy_write"  # a random value in the plugin's own ownerless record
 RECORD_MAX_BYTES = 65536
 RECORD_SETTLE_TRIES = 10
 RECORD_SETTLE_DELAY = 0.05
@@ -659,7 +661,7 @@ class _SharedProtections:
                 (record[1] and record[1] in (self._id_of(connection, entry), _connection_id(connection)))
                 or self._own_empty(record)):
             # Its own write: naming this connection, or naming none and bound to
-            # exactly that write (_bind_own_write). Any other is left unresolved.
+            # the plugin's own write (_own_write). Any other is left unresolved.
             entry["record"], entry["removed"] = record, False
 
     def _another_client_involved(self) -> bool:
@@ -695,12 +697,9 @@ class _SharedProtections:
             save = getattr(persistence, "save", None) if persistence is not None else None
             if callable(save):
                 def bound_save(params, _save=save, _persistence=persistence):
-                    result = _save(params)
-                    try:
-                        _bind_own_write(getattr(_persistence, "_connection_file_path", None), params)
-                    except Exception:  # noqa: BLE001 - left unclaimed
-                        log.warning("could not note the plugin's own connection record")
-                    return result
+                    if _own_write(_persistence, params):
+                        return None
+                    return _save(params)
                 _shadow(persistence, "save", bound_save, undo)
         return guard
 
@@ -1116,6 +1115,9 @@ def _connection_id(connection) -> str:
     return value if isinstance(value, str) and 0 < len(value) <= 64 else ""
 
 
+_MARKER_LOCK = threading.RLock()  # the event loop and Proton's worker threads both write it
+
+
 def _read_marker() -> dict:
     path = _owned_marker_path()
     if not path:
@@ -1154,39 +1156,89 @@ def _read_record_file(path: str) -> tuple | None:
 
 
 def _own_empty_record(record: tuple, path) -> bool:
-    """Whether a complete record naming no connection is exactly the one the
-    plugin's own write saved (a connect of its own that failed before Proton set
-    it up): the same bytes, written at the same moment, as noted right after
-    that write. Any other ownerless record's writer is unknown."""
+    """Whether a complete record naming no connection is the plugin's own write
+    (a connect of its own that failed before Proton set it up): the file holds
+    exactly the bytes that write put there, which carry a random value of the
+    plugin's that no other client writes. Any other ownerless record's writer is
+    unknown, however alike it looks."""
     if record[0] != "valid" or record[1] or record[2] is None or not isinstance(path, str):
         return False
     written = _read_marker().get("empty")
-    if not isinstance(written, dict):
+    if not isinstance(written, dict) or not isinstance(written.get("sha256"), str):
         return False
     current = _read_record_file(path)
     if current is None:
         return False
-    data, mtime, size = current
-    return mtime == record[2] == written.get("at") and size == written.get("size") \
-        and hashlib.sha256(data).hexdigest() == written.get("sha256")
+    data, mtime, _size = current
+    return mtime == record[2] and hashlib.sha256(data).hexdigest() == written["sha256"]
 
 
-def _bind_own_write(path, params) -> None:
-    """Right after the plugin's own record write (Proton's save, in its worker
-    thread): a record naming no connection is noted as the plugin's only if the
-    file still holds exactly what that write put there."""
+def _own_write(persistence, params) -> bool:
+    """The plugin's own write of a record naming no connection, in place of
+    Proton's save (the same JSON, written the same way, in the same worker
+    thread) with one more key Proton's reader skips: a random value. The write is
+    noted (its bytes' hash) before it happens, so the record is bound to that very
+    write, never to whatever the file holds when read back. A record naming a
+    connection is bound by its id, and a save that is not Proton's own (another
+    library version) is left to it: such records stay unclaimed. True when the
+    save is handled here: written, or left to another client's newer record."""
     named = getattr(params, "connection_id", None)
-    if not isinstance(path, str) or (isinstance(named, str) and named):
-        return  # one naming a connection is bound by its id
-    expected = json.dumps(params.to_dict()).encode("utf-8")
+    if isinstance(named, str) and named:
+        return False
+    try:
+        from proton.vpn.connection.persistence import ConnectionPersistence
+    except Exception:  # noqa: BLE001
+        return False
+    path = getattr(persistence, "_connection_file_path", None)
+    if getattr(type(persistence), "save", None) is not ConnectionPersistence.save or not isinstance(path, str):
+        return False
+    body = dict(params.to_dict())
+    body[OWN_WRITE_KEY] = secrets.token_hex(16)
+    data = json.dumps(body).encode("utf-8")
+    with _MARKER_LOCK:
+        if not _replaceable_by_own_write(path):
+            # Rewritten since this step's check (another client saved its
+            # connection meanwhile), or unreadable: left as it is, and unclaimed.
+            log.info("left the connection record to the client that wrote it")
+            return True
+        marker = {"empty": {"sha256": hashlib.sha256(data).hexdigest()}}
+        owned = _read_owned_id()
+        if owned:
+            marker["id"] = owned
+        _write_marker(marker)
+        with open(path, "wb") as fh:  # as Proton's save: in place
+            fh.write(data)
+    return True
+
+
+def _replaceable_by_own_write(path: str) -> bool:
+    """Right before the plugin's own ownerless write: whether the record there is
+    one it may replace. None, its own earlier write, one naming the plugin's
+    connection, or one from before this boot; never another client's that landed
+    after the step's check, nor one that cannot be read."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
     current = _read_record_file(path)
-    if current is None or current[0] != expected:
-        return  # rewritten meanwhile (another client's), or unreadable: not claimed
-    data = {"empty": {"at": current[1], "size": current[2], "sha256": hashlib.sha256(expected).hexdigest()}}
-    owned = _read_owned_id()
-    if owned:
-        data["id"] = owned
-    _write_marker(data)
+    if current is None:
+        return False
+    data, mtime, _size = current
+    if not _this_boot(mtime):
+        return True
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    named = parsed.get("connection_id") if isinstance(parsed, dict) else None
+    if isinstance(named, str) and named:
+        return named == _read_owned_id()
+    if named is not None or not isinstance(parsed, dict):
+        return False
+    written = _read_marker().get("empty")
+    return isinstance(written, dict) and hashlib.sha256(data).hexdigest() == written.get("sha256")
 
 
 def _write_owned_id(connection_id: str) -> None:
@@ -1197,28 +1249,34 @@ def _write_owned_id(connection_id: str) -> None:
     if connection_id:
         _write_marker({"id": connection_id})
         return
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        log.warning("could not forget the plugin's connection: %s", type(exc).__name__)
+    with _MARKER_LOCK:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("could not forget the plugin's connection: %s", type(exc).__name__)
 
 
 def _write_marker(data: dict) -> None:
+    """Replace the marker whole. Each write has a temporary file of its own, and
+    writes from the event loop and Proton's worker threads take turns."""
     path = _owned_marker_path()
     if not path:
         return
-    try:
-        tmp = f"{path}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(data))
-        os.replace(tmp, path)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        log.warning("could not note the plugin's own connection: %s", type(exc).__name__)
+    with _MARKER_LOCK:
+        tmp = f"{path}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data))
+            os.replace(tmp, path)
+        except OSError as exc:
+            log.warning("could not note the plugin's own connection: %s", type(exc).__name__)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 SESSION_MARKER = "proton-for-omarchy-session.json"

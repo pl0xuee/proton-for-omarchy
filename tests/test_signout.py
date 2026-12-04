@@ -1255,8 +1255,21 @@ class SignOutTests(unittest.TestCase):
         def another_write():
             with open(os.path.join(self.record_dir, "connection_persistence.json"), "w") as fh:
                 json.dump(theirs, fh)
-        for when in ("during the save", "after the save"):
+
+        def identical_write():
+            # Byte for byte what Proton's save writes for the same parameters, at
+            # the same moment as the plugin's write (a coarse clock), before the
+            # plugin reads anything back.
+            path = os.path.join(self.record_dir, "connection_persistence.json")
+            mine = os.stat(path)
+            with open(path, "w") as fh:
+                json.dump({"connection_id": None}, fh)
+            os.utime(path, ns=(mine.st_atime_ns, mine.st_mtime_ns))
+        for when in ("during the save", "after the save", "identical, at the same moment"):
             with self.subTest(when=when):
+                record_file = os.path.join(self.record_dir, "connection_persistence.json")
+                if os.path.exists(record_file):
+                    os.unlink(record_file)
                 real = self.real_connector()
                 connection = real.Connection()
                 note_owned(connection._unique_id)
@@ -1268,8 +1281,10 @@ class SignOutTests(unittest.TestCase):
                             super().save(params)
                             another_write()
                     connection._connection_persistence = Racing(self.record_dir)
-                else:
+                elif when == "after the save":
                     real.after_add.append(another_write)
+                else:
+                    real.after_add.append(identical_write)
                 error = real.states.Error(real.states.StateContext(
                     event=real.events.TunnelSetupFailed(real.events.EventContext(connection=connection)),
                     connection=connection))
@@ -1284,6 +1299,85 @@ class SignOutTests(unittest.TestCase):
                 for name in os.listdir(self.sys_net):
                     os.unlink(os.path.join(self.sys_net, name))
 
+    def test_the_plugins_ownerless_write_never_replaces_another_clients_newer_record(self):
+        # The plugin's connect fails before Proton set it up. Its step's check
+        # passes, then another client saves its connection before the plugin's
+        # write runs (or its own failed connect's record was already there): the
+        # plugin leaves that record as it is and claims nothing.
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        theirs = "11111111-2222-3333-4444-555555555555"
+        for when in ("between the check and the write", "an ownerless one already there"):
+            with self.subTest(when=when):
+                if os.path.exists(path):
+                    os.unlink(path)
+                real = self.real_connector()
+                connection = real.Connection()
+                real.protections.note(connection)
+                connection._unique_id = None
+                real_token = proton_client.secrets.token_hex
+                landed = []
+
+                def token(n, _real=real_token):
+                    if not landed and when == "between the check and the write":
+                        landed.append(True)
+                        self.left_behind(theirs)
+                    return _real(n)
+                if when == "an ownerless one already there":
+                    self.write_record(None)
+                before = None
+                if when == "an ownerless one already there":
+                    with open(path, "rb") as fh:
+                        before = fh.read()
+                error = real.states.Error(real.states.StateContext(
+                    event=real.events.Timeout(real.events.EventContext(connection=connection)),
+                    connection=connection))
+                with mock.patch.object(proton_client.secrets, "token_hex", token):
+                    real.run(real.connector._update_state(error))
+                with open(path, "rb") as fh:
+                    after = fh.read()
+                self.assertNotIn(proton_client.OWN_WRITE_KEY.encode(), after)
+                if before is not None:
+                    self.assertEqual(after, before)
+                else:
+                    self.assertEqual(json.loads(after)["connection_id"], theirs)
+                self.assertFalse(real.protections._own_empty(real.protections._record()))
+                open(os.path.join(self.sys_net, "pvpnksintrf0"), "w").close()
+                self.assertTrue(real.protections.left_by_other_client())
+                os.unlink(os.path.join(self.sys_net, "pvpnksintrf0"))
+    def test_the_plugins_ownerless_write_replaces_a_record_from_before_this_boot(self):
+        path = self.write_record("11111111-2222-3333-4444-555555555555")
+        os.utime(path, (time.time() - 600, time.time() - 600))
+        self.boot(60)
+        real = self.real_connector()
+        connection = real.Connection()
+        real.protections.note(connection)
+        connection._unique_id = None
+        error = real.states.Error(real.states.StateContext(
+            event=real.events.Timeout(real.events.EventContext(connection=connection)), connection=connection))
+        real.run(real.connector._update_state(error))
+        with open(path) as fh:
+            self.assertIn(proton_client.OWN_WRITE_KEY, json.load(fh))
+        self.assertTrue(real.protections._own_empty(real.protections._record()))
+
+    def test_marker_writes_from_several_threads_never_collide(self):
+        import threading as threads
+        errors = []
+
+        def write(n):
+            for i in range(50):
+                proton_client._write_marker({"id": f"{n}-{i}", "empty": {"sha256": "0" * 64}})
+                if not proton_client._read_marker():
+                    errors.append(n)
+        workers = [threads.Thread(target=write, args=(n,)) for n in range(6)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        self.assertEqual(errors, [])
+        runtime = os.path.dirname(proton_client._owned_marker_path())
+        self.assertEqual([n for n in os.listdir(runtime) if n.endswith(".tmp")], [])
+
     def test_an_ownerless_record_is_claimed_only_while_it_is_exactly_the_plugins_write(self):
         real = self.real_connector()
         connection = real.Connection()
@@ -1291,12 +1385,24 @@ class SignOutTests(unittest.TestCase):
         real.run(connection.add_persistence())  # outside a guarded step: nothing noted
         record = real.protections._record()
         self.assertFalse(real.protections._own_empty(record))
+        os.unlink(os.path.join(self.record_dir, "connection_persistence.json"))
         real.protections.note(connection)
         error = real.states.Error(real.states.StateContext(
             event=real.events.Timeout(real.events.EventContext(connection=connection)), connection=connection))
         real.run(real.connector._update_state(error))
         record = real.protections._record()
         self.assertTrue(real.protections._own_empty(record))
+        # Proton's own reader takes it as the record it saved (the extra key is skipped).
+        from unittest import mock
+        from proton.vpn.connection.persistence import ConnectionPersistence
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        with open(path) as fh:
+            saved = json.load(fh)
+        self.assertIsNone(saved["connection_id"])
+        self.assertEqual(len(saved[proton_client.OWN_WRITE_KEY]), 32)
+        with mock.patch("proton.vpn.connection.persistence.ConnectionParameters.from_dict",
+                        side_effect=lambda d: d):
+            self.assertIsNone(ConnectionPersistence(self.record_dir).load()["connection_id"])
         # Rewritten in place with other bytes, its time kept (a coarse clock): no longer the plugin's.
         path = os.path.join(self.record_dir, "connection_persistence.json")
         stat_before = os.stat(path)

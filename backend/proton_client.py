@@ -134,7 +134,14 @@ SYS_NET = "/sys/class/net"
 
 
 def _tunnel_device_up() -> bool:
-    return os.path.lexists(os.path.join(SYS_NET, TUNNEL_DEVICE))
+    """Whether proton0 is there; if that cannot be told (a read error), it may be."""
+    try:
+        os.lstat(os.path.join(SYS_NET, TUNNEL_DEVICE))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
 
 
 # Proton's kill switch is one set of NetworkManager connections shared by every
@@ -144,6 +151,8 @@ def _tunnel_device_up() -> bool:
 OTHER_CLIENT_NAMES = frozenset({"protonvpn-app", "protonvpn"})  # the official app, the CLI
 OTHER_CLIENT_MODULES = {"proton.vpn.app": "protonvpn-app", "proton.vpn.cli": "protonvpn"}
 PROC = "/proc"
+CMDLINE_MAX_BYTES = 65536
+CMDLINE_MAX_ARGS = 256
 
 
 def _client_may_connect(name: str, rest: list[str]) -> bool:
@@ -155,6 +164,9 @@ def _client_may_connect(name: str, rest: list[str]) -> bool:
     if "--help" in rest or "-h" in rest:
         return False
     return any(not a.startswith("-") for a in rest)  # no command: it prints its help
+
+
+PYTHON_VALUE_OPTIONS = ("-W", "-X", "--check-hash-based-pycs")  # the interpreter's options that take a value
 
 
 def _is_other_client(args: list[str]) -> bool:
@@ -175,7 +187,7 @@ def _is_other_client(args: list[str]) -> bool:
             return False
         if arg == "-c":
             return False
-        if arg.startswith("-") or (i > 1 and args[i - 1] in ("-W", "-X")):
+        if arg.startswith("-") or (i > 1 and args[i - 1] in PYTHON_VALUE_OPTIONS):
             continue  # an option, or the value of -W / -X
         name = os.path.basename(arg)  # python -s /usr/bin/protonvpn-app
         return name in OTHER_CLIENT_NAMES and _client_may_connect(name, args[i + 1:])
@@ -190,16 +202,26 @@ def _other_client_running() -> bool:
     try:
         entries = os.listdir(PROC)
     except OSError:
-        return False
+        return True  # cannot be told: one may be running
+    uid = os.getuid()
     for name in entries:
         if not name.isdigit() or name == me:
             continue
         try:
             with open(os.path.join(PROC, name, "cmdline"), "rb") as fh:
-                raw = fh.read(4096)
-        except OSError:
+                raw = fh.read(CMDLINE_MAX_BYTES)
+        except PermissionError:
+            # Another user's process (hidepid) is skipped; one of this user's that
+            # cannot be read may be a Proton client.
+            try:
+                if os.stat(os.path.join(PROC, name)).st_uid == uid:
+                    return True
+            except OSError:
+                pass
             continue
-        args = [a.decode("utf-8", "replace") for a in raw.split(b"\0")[:8] if a]
+        except OSError:
+            continue  # it exited meanwhile
+        args = [a.decode("utf-8", "replace") for a in raw.split(b"\0")[:CMDLINE_MAX_ARGS] if a]
         if _is_other_client(args):
             return True
     return False
@@ -245,8 +267,10 @@ def _this_boot(written_ns) -> bool:
 def _protections_in_place() -> bool:
     try:
         names = os.listdir(SYS_NET)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        return True  # cannot be told: they may be
     return any(name.startswith(PROTECTION_DEVICE_PREFIXES) for name in names)
 
 
@@ -289,9 +313,13 @@ class _StepGuard:
 
     async def stand_down(self) -> bool:
         if not self.tripped:
-            seen = self._other_client()
-            if inspect.isawaitable(seen):
-                seen = await seen
+            try:
+                seen = self._other_client()
+                if inspect.isawaitable(seen):
+                    seen = await seen
+            except Exception:  # noqa: BLE001 - whose it is cannot be told: left alone
+                log.warning("could not tell whether another Proton VPN client is involved")
+                seen = True
             if seen:
                 self.tripped = True
         return self.tripped
@@ -396,6 +424,15 @@ class _SharedProtections:
             return _always
         return None
 
+    def _found_not_own(self, connection) -> bool:
+        """A connection found on record at the start that the plugin did not
+        start: its id is not the plugin's, or it has none (or an invalid one) and
+        the record is not the plugin's own failed connect."""
+        connection_id = _connection_id(connection)
+        if connection_id:
+            return connection_id != _read_owned_id()
+        return not _own_empty_record(self._record())
+
     @staticmethod
     def _mark_own(state, connection) -> None:
         """A connection the plugin's connector brought up is the plugin's own,
@@ -419,10 +456,20 @@ class _SharedProtections:
         it outlives a shell restart, which the plugin's memory of it does not."""
         if self._persistence is None or not _protections_in_place():
             return False
-        record = self._broken_as_absent(self._record())
+        record = self._record()
         if record[0] == "partial":
-            return True  # being written, or unreadable: whose it is cannot be told, so it stays
-        if record[0] != "valid" or not record[1] or record[1] == _read_owned_id():
+            # Being written, or left unreadable (a client killed mid-write, a read
+            # error): whose it is cannot be told, so it stays. Only one from before
+            # this boot names no connection of this boot.
+            return _this_boot(record[1])
+        if record[0] != "valid":
+            return False
+        if not record[1]:
+            # Complete, but naming no connection: a connect that failed before
+            # Proton set it up saves that. The plugin's own is noted as such;
+            # another client's, or one whose writer cannot be told, keeps them.
+            return not _own_empty_record(record) and _this_boot(record[2])
+        if record[1] == _read_owned_id():
             return False
         # A record from before this boot names no connection of this boot: the
         # plugin's own, say, from a shutdown while connected, whose marker went
@@ -456,7 +503,7 @@ class _SharedProtections:
                 data = json.loads(fh.read(RECORD_MAX_BYTES).decode("utf-8"))
             after = os.stat(path)
             current = data.get("connection_id") if isinstance(data, dict) else None
-        except (OSError, ValueError, AttributeError):
+        except Exception:  # noqa: BLE001 - unreadable (a nested one, say): whose it is is unknown
             return ("partial", before.st_mtime_ns, before.st_size)
         if (after.st_mtime_ns, after.st_size) != (before.st_mtime_ns, before.st_size):
             return ("partial", after.st_mtime_ns, after.st_size)  # rewritten while read
@@ -465,6 +512,8 @@ class _SharedProtections:
 
     @staticmethod
     def _broken_as_absent(record: tuple) -> tuple:
+        """A record unreadable for over a second, as Proton's own load reads it
+        (no record). The plugin never takes that as proof that nobody owns it."""
         if record[0] == "partial" and record[1] is not None and time.time_ns() - record[1] > RECORD_STALE_NS:
             return ("absent",)
         return record
@@ -542,11 +591,21 @@ class _SharedProtections:
             else:
                 # A partial record is unresolved even when it is the baseline: it
                 # is read again until it settles.
-                record = self._broken_as_absent(raw)
-                if record != raw:
-                    return False  # left broken, its writer gone: nobody's, as Proton reads it
+                if self._broken_as_absent(raw) != raw:
+                    # Unreadable for over a second: no write in progress, but whose
+                    # it is cannot be told. One that broke since this connection
+                    # appeared was another writer's; one that was already like this
+                    # is no sign by itself, but another client that is active may
+                    # own the protections all the same.
+                    if before is not None and raw == before:
+                        # Only one from before this boot is nobody's by itself.
+                        return _this_boot(raw[1]) or _another_client_active()
+                    return True
+                record = raw
                 if record[0] == "valid":
-                    return bool(record[1]) and record[1] not in (connection_id, _read_owned_id())
+                    if not record[1]:  # naming no connection: not this one's write
+                        return not _own_empty_record(record)
+                    return record[1] not in (connection_id, _read_owned_id())
                 if record[0] == "absent":
                     # A record that named a connection has gone (or broke): a client
                     # connecting has none yet, so while one runs it may be its turn.
@@ -577,8 +636,12 @@ class _SharedProtections:
         record = self._record()
         if removed and record == ("absent",):
             entry["record"], entry["removed"] = record, True
-        elif not removed and record[0] == "valid" and record[1] == self._id_of(connection, entry):
+        elif not removed and record[0] == "valid" \
+                and record[1] in (self._id_of(connection, entry), _connection_id(connection)):
+            # Its own write, with the id Proton had then ("" once it cleared it).
             entry["record"], entry["removed"] = record, False
+            if not record[1] and record[2] is not None:
+                _note_own_empty_record(record[2])
 
     def _another_client_involved(self) -> bool:
         if self.taking_over:  # the user's own Kill Switch change: theirs to make
@@ -622,6 +685,12 @@ class _SharedProtections:
     def install(self, connector) -> None:
         protections = self
         self._persistence = getattr(connector, "_connection_persistence", None)
+        if self._persistence is None:
+            try:  # another version of the library: the record is still where Proton keeps it
+                from proton.vpn.connection.persistence import ConnectionPersistence
+                self._persistence = ConnectionPersistence()
+            except Exception:  # noqa: BLE001
+                log.warning("Proton's connection record cannot be found")
         update = connector._update_state
 
         async def update_state(state, *args, **kwargs):
@@ -630,7 +699,7 @@ class _SharedProtections:
             starting = not protections._started
             if starting:
                 protections._started = True
-                if connection is not None and _connection_id(connection) != _read_owned_id():
+                if connection is not None and protections._found_not_own(connection):
                     protections.foreign = connection
             previous, protections._last_type = protections._last_type, int(getattr(state, "type", -1))
             # Connecting or connected straight to disconnected, with no Disconnecting
@@ -1013,21 +1082,43 @@ def _connection_id(connection) -> str:
     return value if isinstance(value, str) and 0 < len(value) <= 64 else ""
 
 
-def _read_owned_id() -> str:
-    """The id of the last connection this plugin started in this login session."""
+def _read_marker() -> dict:
     path = _owned_marker_path()
     if not path:
-        return ""
+        return {}
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return ""
+                return {}
             data = json.loads(fh.read(512))
     except (OSError, ValueError):
-        return ""
-    value = data.get("id") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _read_owned_id() -> str:
+    """The id of the last connection this plugin started in this login session."""
+    value = _read_marker().get("id")
     return value if isinstance(value, str) and 0 < len(value) <= 64 else ""
+
+
+def _own_empty_record(record: tuple) -> bool:
+    """Whether a complete record naming no connection is the one the plugin's
+    own failed connect saved (noted by when it was written)."""
+    written = _read_marker().get("empty")
+    return record[0] == "valid" and not record[1] and record[2] is not None \
+        and isinstance(written, int) and written == record[2]
+
+
+def _note_own_empty_record(written_ns: int) -> None:
+    """Note (best effort) that the record naming no connection, written then, is
+    the plugin's own (a connect of its own that failed before Proton set it up)."""
+    data = {"empty": int(written_ns)}
+    owned = _read_owned_id()
+    if owned:
+        data["id"] = owned
+    _write_marker(data)
 
 
 def _write_owned_id(connection_id: str) -> None:
@@ -1035,14 +1126,26 @@ def _write_owned_id(connection_id: str) -> None:
     path = _owned_marker_path()
     if not path:
         return
+    if connection_id:
+        _write_marker({"id": connection_id})
+        return
     try:
-        if not connection_id:
-            os.unlink(path)
-            return
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning("could not forget the plugin's connection: %s", type(exc).__name__)
+
+
+def _write_marker(data: dict) -> None:
+    path = _owned_marker_path()
+    if not path:
+        return
+    try:
         tmp = f"{path}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"id": connection_id}))
+            fh.write(json.dumps(data))
         os.replace(tmp, path)
     except FileNotFoundError:
         pass

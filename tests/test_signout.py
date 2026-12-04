@@ -964,7 +964,7 @@ class SignOutTests(unittest.TestCase):
         # Read again while being written: it settles on the plugin's own record.
         real = self.real_connector(on_record=True, owned=True)
         connection = real.connector.current_connection
-        reads = iter([("partial", 1, 0), ("valid", connection._unique_id, 2)])
+        reads = iter([("partial", time.time_ns(), 0), ("valid", connection._unique_id, 2)])
         with mock.patch.object(proton_client._SharedProtections, "_record", lambda _self: next(reads)), \
                 mock.patch.object(proton_client, "RECORD_SETTLE_DELAY", 0):
             self.assertFalse(real.run(real.protections.superseded(connection)))
@@ -1133,6 +1133,125 @@ class SignOutTests(unittest.TestCase):
                 for name in os.listdir(self.sys_net):
                     os.unlink(os.path.join(self.sys_net, name))
 
+    def test_evidence_that_cannot_be_read_counts_as_another_client(self):
+        from unittest import mock
+        real_listdir, real_lstat, real_open = os.listdir, os.lstat, open
+
+        def listdir(path):
+            if path in (self.proc, self.sys_net):
+                raise PermissionError(path)
+            return real_listdir(path)
+
+        def lstat(path, *a, **k):
+            if path.startswith(self.sys_net):
+                raise PermissionError(path)
+            return real_lstat(path, *a, **k)
+        with mock.patch.object(proton_client.os, "listdir", listdir), \
+                mock.patch.object(proton_client.os, "lstat", lstat):
+            self.assertTrue(proton_client._other_client_running())
+            self.assertTrue(proton_client._tunnel_device_up())
+            self.assertTrue(proton_client._protections_in_place())
+        # A process of this user's whose command line cannot be read may be one; a
+        # process that exited meanwhile, or another user's, is not.
+        self.process(4300, "/usr/bin/bash")
+
+        def unreadable(path, *a, **k):
+            if path == os.path.join(self.proc, "4300", "cmdline"):
+                raise PermissionError(path)
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", unreadable):
+            self.assertTrue(proton_client._other_client_running())
+            other_user = os.getuid() + 1
+            with mock.patch.object(proton_client.os, "getuid", lambda: other_user):
+                self.assertFalse(proton_client._other_client_running())
+        shutil.rmtree(os.path.join(self.proc, "4300"))
+        os.makedirs(os.path.join(self.proc, "4301"))  # gone before its command line was read
+        self.assertFalse(proton_client._other_client_running())
+        self.assertFalse(proton_client._tunnel_device_up())
+        self.assertFalse(proton_client._protections_in_place())
+
+    def test_a_long_command_line_is_read_in_full(self):
+        self.process(4310, "/usr/bin/python3", "-X", "dev", "-W", "ignore", "-s", "-E", "-u", "/usr/bin/protonvpn-app")
+        self.assertTrue(proton_client._other_client_running())
+        shutil.rmtree(os.path.join(self.proc, "4310"))
+        self.process(4311, "/usr/bin/python3", "--check-hash-based-pycs", "default", "/usr/bin/protonvpn-app")
+        self.assertTrue(proton_client._other_client_running())
+
+    def test_a_check_that_fails_stands_down(self):
+        def broken():
+            raise RuntimeError("cannot tell")
+        guard = proton_client._StepGuard(broken)
+        self.assertTrue(asyncio.run(guard.stand_down()))
+        self.assertTrue(guard.tripped)
+
+    def test_a_record_that_cannot_be_parsed_at_all_is_unknown(self):
+        real = self.real_connector(on_record=True, owned=True)
+        with open(os.path.join(self.record_dir, "connection_persistence.json"), "w") as fh:
+            fh.write("[" * 200000)
+        self.assertEqual(real.protections._record()[0], "partial")
+        real.log.clear()
+        real.disconnected_elsewhere()
+        self.assertEqual([e for e in real.log if e != "tunnel stopped"], [])
+
+    def write_record(self, connection_id):
+        record = os.path.join(self.record_dir, "connection_persistence.json")
+        with open(record, "w") as fh:
+            json.dump({"connection_id": connection_id}, fh)
+        return record
+
+    def test_a_record_naming_no_connection_is_not_proof_nobody_owns_it(self):
+        # A CLI connect that failed before Proton set it up saves a record naming
+        # no connection, its kill switch on, and exits: the start leaves it.
+        open(os.path.join(self.sys_net, "pvpnksintrf0"), "w").close()
+        self.write_record(None)
+        real = self.real_connector()
+        self.assertNotIn("kill switch off", real.log)
+        self.assertTrue(real.protections.left_by_other_client())
+        # The plugin's own connection, overtaken by such a CLI connect: its
+        # tear-down leaves the record and the kill switch.
+        os.unlink(os.path.join(self.record_dir, "connection_persistence.json"))
+        real = self.real_connector(on_record=True, owned=True)
+        connection = real.connector.current_connection
+        real.run(connection.add_persistence())
+        self.write_record(None)
+        real.log.clear()
+        real.disconnected_elsewhere()
+        self.assertEqual([e for e in real.log if e != "tunnel stopped"], [])
+
+    def test_the_plugins_own_record_naming_no_connection_stays_its_own(self):
+        # The plugin's connect fails after Proton removed its profile (its id
+        # cleared): Error saves a record naming no connection. Its clean-up runs,
+        # and so does the start after a shell restart.
+        real = self.real_connector()
+        connection = real.Connection()
+        note_owned(connection._unique_id)
+        real.protections.note(connection)
+        connection._unique_id = None  # Proton removed the profile
+        error = real.states.Error(real.states.StateContext(
+            event=real.events.TunnelSetupFailed(real.events.EventContext(connection=connection)),
+            connection=connection))
+        real.run(real.connector._update_state(error))
+        with open(os.path.join(self.record_dir, "connection_persistence.json")) as fh:
+            self.assertIsNone(json.load(fh)["connection_id"])
+        open(os.path.join(self.sys_net, "pvpnksintrf0"), "w").close()
+        self.assertFalse(real.protections.left_by_other_client())
+        restarted = self.real_connector()
+        self.assertIn("kill switch off", restarted.log)
+
+    def test_a_connection_on_record_without_a_valid_id_is_not_taken_for_the_plugins(self):
+        real = self.real_connector()
+        connection = SimpleNamespace(_unique_id=None)
+        self.write_record(None)
+        self.assertTrue(real.protections._found_not_own(connection))
+        connection._unique_id = "x" * 100  # not an id NetworkManager gives
+        self.assertTrue(real.protections._found_not_own(connection))
+
+    def test_the_record_is_found_without_the_connectors_own_reference(self):
+        protections = proton_client._SharedProtections()
+        connector = SimpleNamespace(_update_state=None)
+        protections.install(connector)
+        self.assertTrue(isinstance(getattr(protections._persistence, "_connection_file_path", None), str))
+
     def test_a_record_gone_while_another_client_runs_is_not_the_plugins_to_clean_up(self):
         self.left_behind(connection_id="11111111-2222-3333-4444-555555555555", device=None)
         record = os.path.join(self.record_dir, "connection_persistence.json")
@@ -1153,9 +1272,10 @@ class SignOutTests(unittest.TestCase):
                 os.makedirs(self.proc)
                 self.left_behind(connection_id="11111111-2222-3333-4444-555555555555", device=None)
 
-    def test_a_record_left_broken_never_stops_the_plugins_own_clean_up(self):
-        # A client killed mid-write leaves it empty for good: Proton's own load
-        # reads that as no record, and so does the plugin once it is not fresh.
+    def test_a_record_that_broke_since_the_connection_appeared_keeps_everything(self):
+        # A client killed mid-write leaves the record empty for good. Proton's own
+        # load reads that as no record, but whose it was cannot be told: the
+        # writer was another client, whose protections may still be in place.
         record = os.path.join(self.record_dir, "connection_persistence.json")
         for app in (False, True):
             with self.subTest(app_open=app):
@@ -1164,14 +1284,11 @@ class SignOutTests(unittest.TestCase):
                     fh.write("")
                 os.utime(record, (time.time() - 5, time.time() - 5))
                 if app:
-                    self.app_starts()  # in the tray: it may be connecting by now
+                    self.app_starts()
                 real.log.clear()
                 real.run(real.connector.disconnect())
                 real.disconnected_elsewhere()
-                self.assertIn("record removed", real.log)
-                # The broken record was nobody's, so the plugin removes it; with the
-                # app running, the kill switch may be its by then, so it stays on.
-                self.assertEqual("kill switch off" in real.log, not app)
+                self.assertEqual([e for e in real.log if e != "tunnel stopped"], [])
                 if os.path.exists(record):
                     os.unlink(record)
                 shutil.rmtree(self.proc)
@@ -1189,14 +1306,77 @@ class SignOutTests(unittest.TestCase):
         guard.restore()
         self.assertIs(connection.remove_persistence, remove_persistence)
 
-    def test_an_unreadable_record_that_was_already_there_never_stops_a_tear_down(self):
+    def broken_when_it_appeared(self, real):
+        """Proton's record was already unreadable, left broken long ago, when the
+        connection appeared."""
         record = os.path.join(self.record_dir, "connection_persistence.json")
         with open(record, "w") as fh:
             fh.write("{not json")
-        os.utime(record, (time.time() - 60, time.time() - 60))  # left broken long ago
+        os.utime(record, (time.time() - 60, time.time() - 60))
+        connection = real.connector.current_connection
+        real.protections._entry(connection)["record"] = real.protections._record()
+        self.assertEqual(real.protections._record()[0], "partial")
+
+    def boot(self, seconds_ago):
+        with open(os.path.join(self.proc, "stat"), "w") as fh:
+            fh.write(f"cpu  1 2 3\nbtime {int(time.time()) - seconds_ago}\nprocesses 5\n")
+
+    def test_an_unreadable_record_from_before_this_boot_never_stops_a_tear_down(self):
         real = self.real_connector(on_record=True, owned=True)
+        self.boot(30)
+        self.broken_when_it_appeared(real)  # broken 60 s ago: before this boot
+        real.log.clear()
         real.disconnected_elsewhere()
-        self.assertIn("kill switch off", real.log)
+        for step in ("record removed", "kill switch off", "split tunneling cleared"):
+            self.assertIn(step, real.log)
+
+    def test_an_unreadable_record_from_this_boot_already_there_keeps_everything(self):
+        # Whose it is cannot be told, even with no other client seen running.
+        real = self.real_connector(on_record=True, owned=True)
+        self.boot(600)
+        self.broken_when_it_appeared(real)
+        real.log.clear()
+        real.disconnected_elsewhere()
+        self.assertEqual([e for e in real.log if e != "tunnel stopped"], [])
+
+    def test_an_unreadable_record_already_there_still_asks_for_another_client(self):
+        # Already broken when the connection appeared: no sign by itself, but a
+        # client that runs, or a tunnel that is up, may own the protections.
+        for other in ("app", "tunnel"):
+            with self.subTest(other=other):
+                real = self.real_connector(on_record=True, owned=True)
+                self.broken_when_it_appeared(real)
+                if other == "app":
+                    self.app_starts()
+                else:
+                    self.app_tunnel_device_up()
+                real.log.clear()
+                real.disconnected_elsewhere()
+                for step in ("record removed", "kill switch off", "split tunneling cleared"):
+                    self.assertNotIn(step, real.log)
+                shutil.rmtree(self.proc)
+                os.makedirs(self.proc)
+                for name in os.listdir(self.sys_net):
+                    os.unlink(os.path.join(self.sys_net, name))
+
+    def test_an_unreadable_record_from_this_boot_keeps_a_left_on_kill_switch(self):
+        # No connection of the plugin's: a start, or a save, leaves protections in
+        # place while the record cannot be read, however long it has been so.
+        record = os.path.join(self.record_dir, "connection_persistence.json")
+        open(os.path.join(self.sys_net, "pvpnksintrf0"), "w").close()
+        with open(os.path.join(self.proc, "stat"), "w") as fh:
+            fh.write(f"cpu  1 2 3\nbtime {int(time.time()) - 600}\nprocesses 5\n")
+        for age, kept in ((5, True), (None, False)):
+            with self.subTest(age=age):
+                with open(record, "w") as fh:
+                    fh.write("")
+                if age is None:  # from before this boot: names no connection of this boot
+                    os.utime(record, (0, 0))
+                else:
+                    os.utime(record, (time.time() - age, time.time() - age))
+                real = self.real_connector()
+                self.assertEqual("kill switch off" not in real.log, kept)
+                self.assertEqual(real.protections.left_by_other_client(), kept)
 
     def test_a_record_rewritten_while_read_counts_as_being_written(self):
         from unittest import mock
@@ -1371,7 +1551,8 @@ class SignOutTests(unittest.TestCase):
         self.assertFalse(protections.left_by_other_client())  # no kill switch left behind
         open(os.path.join(self.sys_net, "pvpnksintrf1"), "w").close()
         self.assertTrue(protections.left_by_other_client())
-        for result, expected in ((None, False), (SimpleNamespace(connection_id=""), False),
+        # A record naming no connection is no proof that nobody owns them.
+        for result, expected in ((None, False), (SimpleNamespace(connection_id=""), True),
                                  (OSError("unreadable"), True)):
             with self.subTest(result=result):
                 protections._persistence = Record(result)

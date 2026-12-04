@@ -14,6 +14,8 @@ Item {
   id: root
 
   property var svc: null
+  // Recents and a connection still being timed count as history too (see README).
+  readonly property bool canClearHistory: !!svc && (svc.history.length > 0 || svc.recents.length > 0 || svc.connected)
   property var tr: null
   property var theme: null
   property real maxHeight: Style.space(440)
@@ -147,7 +149,7 @@ Item {
     var acct = svc.freeTier ? [["upgrade"], ["refreshPlan"], ["diag"]] : [["refreshPlan"], ["diag"]]
     if (diagOpen) acct.push(["copyDiag", "restartBridge"])
     acct.push(["history"])
-    if (historyOpen && svc.history.length > 0) acct.push(["clearHistory"])
+    if (historyOpen && root.canClearHistory) acct.push(["clearHistory"])
     acct.push(["signOut"])
     return acct
   }
@@ -734,7 +736,7 @@ Item {
           }
 
           Chip {
-            visible: root.svc && root.svc.history.length > 0
+            visible: root.canClearHistory
             cursorKey: "clearHistory"
             theme: root.theme
             iconText: "󰆴"

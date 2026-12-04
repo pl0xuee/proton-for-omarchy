@@ -12,6 +12,7 @@ straight into the API call and the local references are dropped.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -107,7 +108,7 @@ def _read_session_marker(server: str) -> tuple[int, bool]:
             data = json.loads(fh.read(4096))
     except (OSError, ValueError):
         return 0, False
-    if not isinstance(data, dict) or data.get("server") != server:
+    if not isinstance(data, dict) or data.get("server") != _marker_name(server):
         return 0, False
     since = data.get("sinceMs")
     if type(since) is not int or not 0 < since <= _now_ms():
@@ -115,7 +116,14 @@ def _read_session_marker(server: str) -> tuple[int, bool]:
     return since, data.get("record") is True
 
 
-def _write_session_marker(server: str, since_ms: int, record: bool = False) -> None:
+def _marker_name(server: str) -> str:
+    """The marker identifies the server without naming it (it may say "not saved")."""
+    return hashlib.sha256(server.encode()).hexdigest()[:16]
+
+
+def _write_session_marker(server: str, since_ms: int, record: bool = False) -> bool:
+    """False when the marker could neither be written nor removed, so it may still
+    say an earlier `record` value."""
     path = _session_marker_path()
     if not path:
         return
@@ -126,10 +134,23 @@ def _write_session_marker(server: str, since_ms: int, record: bool = False) -> N
         tmp = f"{path}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"server": server, "sinceMs": since_ms, "record": bool(record)}))
+            fh.write(json.dumps({"server": _marker_name(server), "sinceMs": since_ms, "record": bool(record)}))
         os.replace(tmp, path)
+        return True
+    except FileNotFoundError:
+        return True  # nothing to remove
     except OSError:
         pass
+    # Could not be rewritten: remove it instead (works on a full tmpfs). A connection
+    # with no marker is never saved after a restart.
+    for leftover in (f"{path}.{os.getpid()}.tmp", path):
+        try:
+            os.unlink(leftover)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+    return True
 
 
 def _error_text(exc: BaseException) -> str:
@@ -216,7 +237,9 @@ class ProtonClient:
         self._traffic_task: asyncio.Task | None = None
         self._session: dict | None = None  # the connection being timed for history
         self._session_task: asyncio.Task | None = None
-        self.history_enabled = True
+        # None until the panel says (set_history, sent as soon as the backend is
+        # ready): nothing is recorded before the user's choice is known.
+        self.history_enabled: bool | None = None
         self._record_next = False  # whether the connection now coming up may be saved to history
         self._connect_task: asyncio.Task | None = None
         self._connect_started = False
@@ -511,7 +534,10 @@ class ProtonClient:
                 self.connected_since_ms = since or _now_ms()
                 # A connection already up before this backend started keeps the history
                 # opt-out it had; when that is unknown, it is never saved.
-                self._record_next = self.history_enabled and (was_recordable if restoring else True)
+                if restoring:  # the marker says whether it may be saved; history must not be off
+                    self._record_next = self.history_enabled is not False and was_recordable
+                else:
+                    self._record_next = self.history_enabled is True
                 _write_session_marker(name_now, self.connected_since_ms, self._record_next)
                 self.requires_reconnect.clear()
                 data["requiresReconnectFlags"] = []
@@ -527,7 +553,7 @@ class ProtonClient:
             if self._session and self._session["server"] != name:
                 self._finish_session()
                 # A new server within this backend's own lifetime: a fresh connection.
-                self._record_next = self.history_enabled
+                self._record_next = self.history_enabled is True
                 _write_session_marker(name, self.connected_since_ms, self._record_next)
             if self._session is None and name:
                 self._start_session(data["server"], current, self._record_next)
@@ -672,7 +698,8 @@ class ProtonClient:
                          "label": (current or {}).get("label") or server.get("name", ""),
                          "start": (self.connected_since_ms // 1000) or int(time.time()), "rx": 0, "tx": 0,
                          # Only a connection made entirely with history on is ever saved.
-                         "record": self.history_enabled and (record is None or record)}
+                         "record": (self.history_enabled is True) if record is None
+                                   else (bool(record) and self.history_enabled is not False)}
         if self._session_task is None or self._session_task.done():
             try:
                 self._session_task = asyncio.get_running_loop().create_task(self._session_loop())
@@ -707,7 +734,7 @@ class ProtonClient:
             self._session_task.cancel()
             self._session_task = None
         self.retry_history_clear()
-        if not session or not session.get("record") or not self.history_enabled \
+        if not session or not session.get("record") or self.history_enabled is not True \
                 or self.profiles.history_clear_pending:
             # History off at any point during this connection, or an earlier
             # deletion is not confirmed yet: nothing new is saved.
@@ -720,9 +747,41 @@ class ProtonClient:
         except Exception as exc:  # noqa: BLE001
             log.warning("could not store history: %s", _error_text(exc))
 
+    def history_recording(self) -> bool:
+        """Whether anything about connections (history, recents) may be saved now."""
+        return self.history_enabled is True and not self.profiles.history_clear_pending
+
+    def forget_current_session(self) -> None:
+        """The connection that is up now is never saved (history was cleared or turned
+        off during it), not even after a backend restart picks it up again."""
+        self._record_next = False
+        if self._session:
+            self._session["record"] = False
+            if not _write_session_marker(self._session["server"], self.connected_since_ms, False):
+                log.warning("could not update the session marker; history stays protected by the clear time")
+
+    def clear_history(self) -> None:
+        """"Clear history": everything up to now goes, including the live connection.
+        Like turning history off, a failed deletion stays pending and is retried."""
+        self._delete_history()
+
+    def _delete_history(self, backups: bool = True) -> None:
+        noted = self.profiles.mark_history_clear_pending()
+        self.forget_current_session()
+        try:
+            self.profiles.clear_history(backups=backups)
+        except ProtocolError as exc:
+            message = ("Could not delete the connection history yet. It will be retried." if noted else
+                       "Could not delete the connection history, nor note it for after a restart. "
+                       "It is retried while the panel is running.")
+            raise ProtocolError("history_clear_failed", message) from exc
+        finally:
+            self.emit("profiles", self.profiles.snapshot())
+
     def set_history_enabled(self, enabled: bool) -> None:
         # Logging stops first; deleting what is saved follows and is retried until
         # it succeeds (retry_history_clear), never silently dropped.
+        startup = self.history_enabled is None  # the panel's first word after a (re)start
         self.history_enabled = enabled
         if enabled:
             # A deletion asked for earlier still has to happen (it is not cancelled by
@@ -730,19 +789,10 @@ class ProtonClient:
             self.retry_history_clear()
             self.emit("profiles", self.profiles.snapshot())
             return
-        self.profiles.mark_history_clear_pending()
-        self._record_next = False
-        if self._session:
-            self._session["record"] = False  # the connection that is up now is never saved
-            # ...not even after a backend restart picks it up again (session marker).
-            _write_session_marker(self._session["server"], self.connected_since_ms, False)
-        try:
-            self.profiles.clear_history()
-        except ProtocolError as exc:
-            raise ProtocolError("history_clear_failed",
-                                "Could not delete the connection history yet. It will be retried.") from exc
-        finally:
-            self.emit("profiles", self.profiles.snapshot())
+        # Turned off now: delete everything, backups too. Already off (a restart):
+        # re-applied without deleting backups, which cannot hold history then
+        # unless a deletion was pending, in which case it runs in full.
+        self._delete_history(backups=not startup or self.profiles.history_clear_pending)
 
     def retry_history_clear(self) -> None:
         """Finish a history deletion that failed earlier; best effort, logged."""
@@ -916,6 +966,8 @@ class ProtonClient:
         return {"server": logical.name}
 
     def _remember_recent(self, pending: dict, server: dict | None) -> None:
+        if not self.history_recording():
+            return  # recents are connection history too: off means nothing is kept
         target = pending.get("target") or {}
         label, detail = self._target_label(target, server)
         try:

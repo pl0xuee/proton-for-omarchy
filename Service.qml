@@ -237,7 +237,8 @@ Item {
     crashCount = 0
     if (!wasReady && panelOpenWanted) request("set_panel_open", { open: true })
     if (!wasReady && !autoRefreshWanted) request("set_auto_refresh", { enabled: false })
-    if (!wasReady && !historyWanted) _syncHistory()
+    // Always: the backend records nothing until it knows this choice.
+    if (!wasReady) _syncHistory()
     deps = s.deps || deps
     auth = s.auth || auth
     if (s.state) _applyState(s.state)
@@ -317,6 +318,9 @@ Item {
   function notify(title, body, urgent) {
     if (!setting("showNotifications", true)) return
     var args = ["notify-send", "-a", "Proton for Omarchy", "-i", "network-vpn"]
+    // With connection history off, nothing about where you connect is kept: transient
+    // notifications stay out of the shell's notification history.
+    if (!historyWanted) args.push("-e")
     if (urgent) args.push("-u", "critical")
     // notify-send bodies are markup: neutralize & on top of sanitizeText.
     args.push("--", Model.sanitizeText(title, 80), Model.sanitizeText(body, 200).replace(/&/g, "&amp;"))

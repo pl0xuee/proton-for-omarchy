@@ -178,8 +178,7 @@ class Bridge:
                 raise ProtocolError("bad_param", "servers must be a list of up to 30 names")
             return await c.measure_latency([protocol.server_name(n) for n in raw])
         if cmd == "clear_history":
-            self.profiles.clear_history()
-            self.emit("profiles", self.profiles.snapshot())
+            c.clear_history()
             return {"cleared": True}
         if cmd == "set_history":
             c.set_history_enabled(protocol.get_bool(p, "enabled"))

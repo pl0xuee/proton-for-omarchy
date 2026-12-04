@@ -15,8 +15,14 @@ class ProfileStoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = os.path.join(self.tmp.name, "sub", "state.json")
+        self._runtime = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = self.tmp.name  # markers stay in the test folder
 
     def tearDown(self):
+        if self._runtime is None:
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+        else:
+            os.environ["XDG_RUNTIME_DIR"] = self._runtime
         self.tmp.cleanup()
 
     def test_toggle_and_persist_private(self):
@@ -243,7 +249,7 @@ class ProfileStoreTests(unittest.TestCase):
             with open(os.path.join(os.path.dirname(self.path), name)) as fh:
                 self.assertNotIn("OLD", fh.read())
 
-    def test_clear_history_removes_stale_temp_files_only(self):
+    def test_clear_history_removes_leftover_temp_files(self):
         store = ProfileStore(self.path)
         store.add_history({"server": "CH#1", "start": 1700000000, "end": 1700000100})
         folder = os.path.dirname(self.path)
@@ -256,7 +262,7 @@ class ProfileStoreTests(unittest.TestCase):
         os.utime(old, (1, 1))
         store.clear_history()
         self.assertFalse(os.path.exists(old))
-        self.assertTrue(os.path.exists(fresh))  # may be a save in progress
+        self.assertFalse(os.path.exists(fresh))  # every save holds the lock the clear runs under
         self.assertTrue(os.path.exists(other))
 
     def test_history_not_duplicated_by_two_bridges(self):

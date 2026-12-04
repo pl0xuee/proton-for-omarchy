@@ -114,7 +114,7 @@ def _mutation(fn=None, *, before_load=None):
                 raise ProtocolError("save_failed", "Could not save favorites") from exc
             try:
                 if before_load is not None:
-                    before_load(self)
+                    before_load(self, *args, **kwargs)
                 self.load()
                 if self.unreadable:
                     raise ProtocolError("state_unreadable", "Could not read the saved favorites, so nothing was changed")
@@ -180,6 +180,15 @@ class ProfileStore:
         # disk as a marker file next to the state, so a restart never forgets it.
         self.history_clear_pending = False
         self.pending_path = path + ".history-clear-pending"
+        # Second copy of that marker, for when the config folder cannot be written
+        # (read-only, full): the per-user runtime folder lasts the login session.
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        digest = hashlib.sha256(os.path.abspath(path).encode()).hexdigest()[:16]
+        self.pending_fallback = (os.path.join(runtime, f"proton-for-omarchy-clear-pending-{digest}")
+                                 if runtime and os.path.isabs(runtime) else "")
+        # When history was last cleared (s). Saved in the file, so any backend that
+        # still holds a connection begun before then never saves it afterwards.
+        self.history_cleared_at = 0
         # True while the state file exists but could not be read: writing then
         # would replace the user's saved favorites and history with empty lists.
         self.unreadable = False
@@ -225,8 +234,8 @@ class ProfileStore:
 
     def load(self, set_aside: bool = True, _attempt: int = 0) -> None:
         """Read the state file. Callers hold the lock whenever `set_aside` is True."""
-        if os.path.lexists(self.pending_path):
-            self.history_clear_pending = True  # asked for before this process started
+        if os.path.lexists(self.pending_path) or (self.pending_fallback and os.path.lexists(self.pending_fallback)):
+            self.history_clear_pending = True  # asked for before this process (or by another one)
         self.unreadable = False
         self.on_disk = False
         seen = None
@@ -280,6 +289,7 @@ class ProfileStore:
         dismissed = raw.get("dismissedUpdate")
         self.dismissed_update = dismissed if isinstance(dismissed, str) and _VERSION_RE.fullmatch(dismissed) else ""
         self.history = self._sanitize_history(raw.get("history"))
+        self.history_cleared_at = _safe_ts(raw.get("historyClearedAt"))
 
     def _set_aside(self, seen: tuple | None) -> bool | None:
         """Move the rejected state file we read (`seen`) to a free `.corrupt` name,
@@ -322,7 +332,7 @@ class ProfileStore:
 
     def _remove_stale_temp_files(self) -> None:
         """Delete temp files a crashed save left behind (they hold a full copy of the
-        state). Only ones older than a minute: a save in progress is never touched."""
+        state). Runs under the lock every save holds, so none is a save in progress."""
         directory = os.path.dirname(self.path)
         try:
             names = os.listdir(directory)
@@ -330,14 +340,13 @@ class ProfileStore:
             return
         except OSError as exc:
             raise ProtocolError("save_failed", "Could not delete an old copy of the history") from exc
-        now = time.time()
         for name in names:
             if not (name.startswith(_TEMP_PREFIX) and name.endswith(_TEMP_SUFFIX)):
                 continue
             path = os.path.join(directory, name)
             try:
                 info = os.lstat(path)
-                if stat.S_ISREG(info.st_mode) and now - info.st_mtime > 60:
+                if stat.S_ISREG(info.st_mode):
                     os.unlink(path)
             except FileNotFoundError:
                 continue
@@ -424,7 +433,7 @@ class ProfileStore:
         os.makedirs(directory, mode=0o700, exist_ok=True)
         payload = json.dumps({"version": STATE_VERSION, "favorites": self.favorites,
                               "recents": self.recents, "dismissedUpdate": self.dismissed_update,
-                              "history": self.history},
+                              "history": self.history, "historyClearedAt": self.history_cleared_at},
                              indent=1, ensure_ascii=False)
         fd, tmp = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX, dir=directory)
         try:
@@ -537,6 +546,8 @@ class ProfileStore:
         entry = self._history_entry(session)
         if entry is None:
             return
+        if self.history_clear_pending or entry["start"] < self.history_cleared_at:
+            return  # a deletion is outstanding, or this connection began before the last clear
         if any(h["server"] == entry["server"] and h["start"] == entry["start"] for h in self.history):
             return  # another bridge (overlapping during a reload) already saved this session
         previous = self.history
@@ -547,32 +558,48 @@ class ProfileStore:
             self.history = previous
             raise
 
-    def mark_history_clear_pending(self) -> None:
+    def mark_history_clear_pending(self) -> bool:
         """Record that saved history must be deleted, before trying to delete it, so
-        the request outlives a failed attempt and a restart. Best effort on disk:
-        if even the marker cannot be written, memory still keeps it pending."""
+        the request outlives a failed attempt and a restart. Tries the config folder,
+        then the runtime folder. False when neither could be written: then only this
+        process remembers it, and the caller says so."""
         self.history_clear_pending = True
         try:
             os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
             fd = os.open(self.pending_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             os.close(fd)
             _fsync_dir(os.path.dirname(self.path))
+            return True
         except OSError:
             pass
+        if not self.pending_fallback:
+            return False
+        try:
+            fd = os.open(self.pending_fallback, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            os.close(fd)
+            return True
+        except OSError:
+            return False
 
     def _history_clear_done(self) -> None:
         """Drop the pending marker; only then is the deletion reported as done."""
-        try:
-            os.unlink(self.pending_path)
-            _fsync_dir(os.path.dirname(self.path))
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise ProtocolError("save_failed", "Could not finish deleting the history") from exc
+        for path in (self.pending_path, self.pending_fallback):
+            if not path:
+                continue
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise ProtocolError("save_failed", "Could not finish deleting the history") from exc
+        _fsync_dir(os.path.dirname(self.path))
         self.history_clear_pending = False
 
-    @_mutation(before_load=lambda store: store._remove_backups())
-    def clear_history(self) -> None:
+    @_mutation(before_load=lambda store, backups=True: store._remove_backups() if backups else None)
+    def clear_history(self, backups: bool = True) -> None:
+        """Delete saved history and recents. `backups=False` leaves `.corrupt` backups
+        alone; only for re-applying "history is off" at startup, when they cannot
+        hold history this backend was asked to delete (no deletion is pending)."""
         # Runs on a fresh, confirmed read (see _mutation), so entries another bridge
         # saved are cleared too. Done without writing only when there is no state
         # file at all; otherwise the file is rewritten without history, which also
@@ -581,18 +608,18 @@ class ProfileStore:
         # the read, which may need a free backup slot to set a damaged file aside),
         # and so do temp files a crashed save left behind. The read itself may have
         # just moved a damaged state file aside, and that copy can hold history too.
-        self._remove_backups()
+        if backups:
+            self._remove_backups()
         self._remove_stale_temp_files()
-        if not self.on_disk:
-            self.history = []
-            self._history_clear_done()
-            return
-        previous = self.history
-        self.history = []
+        # Recents (where and when you last connected) are connection history too.
+        # Always written (even with no file yet): the clear time must be on disk.
+        previous = self.history, self.recents, self.history_cleared_at
+        self.history, self.recents = [], []
+        self.history_cleared_at = int(time.time())
         try:
             self.save()
         except ProtocolError:
-            self.history = previous
+            self.history, self.recents, self.history_cleared_at = previous
             raise
         self._history_clear_done()
 
@@ -606,6 +633,8 @@ class ProfileStore:
     def add_recent(self, label: str, target: dict, detail: str = "") -> None:
         if target.get("targetType") in ("profile", "fastest", "random"):
             return
+        if self.history_clear_pending:
+            return  # a history deletion (another backend's, too) is still outstanding
         key = target_key(target)
         previous = self.recents
         recents = [r for r in self.recents if r["key"] != key]

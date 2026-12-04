@@ -14,11 +14,18 @@ from protocol import ProtocolError  # noqa: E402
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self._runtime = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = self.tmp.name  # markers stay in the test folder
         self.events = []
         self.store = ProfileStore(os.path.join(self.tmp.name, "state.json"))
         self.client = ProtonClient(lambda t, d: self.events.append((t, d)), self.store)
+        self.client.set_history_enabled(True)  # the panel sends its choice once the backend is ready
 
     def tearDown(self):
+        if self._runtime is None:
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+        else:
+            os.environ["XDG_RUNTIME_DIR"] = self._runtime
         self.tmp.cleanup()
 
     def test_current_target_falls_back_to_server(self):
@@ -158,6 +165,7 @@ class SessionTests(unittest.TestCase):
             # The backend restarts (history on by default) and finds the tunnel up.
             restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
             self._feed(restarted, 2, initial=True)
+            restarted.set_history_enabled(True)  # the panel's setting arrives
             self._feed(restarted, 0)  # disconnect
             self.assertEqual(ProfileStore(self.store.path).history, [])
             # Opted out while connected (history on at the start), then a restart.
@@ -168,12 +176,14 @@ class SessionTests(unittest.TestCase):
             self.client.set_history_enabled(True)
             restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
             self._feed(restarted, 2, initial=True)
+            restarted.set_history_enabled(True)
             self._feed(restarted, 0)
             self.assertEqual(ProfileStore(self.store.path).history, [])
             # Unknown provenance (no marker): never saved. A new connection with history on is.
             self.assertFalse(os.path.exists(os.path.join(self.tmp.name, proton_client.SESSION_MARKER)))
             restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
             self._feed(restarted, 2, initial=True)
+            restarted.set_history_enabled(True)
             self._feed(restarted, 0)
             self.assertEqual(ProfileStore(self.store.path).history, [])
             self._feed(restarted, 2)
@@ -194,6 +204,7 @@ class SessionTests(unittest.TestCase):
                 self.client.set_history_enabled(False)
             self.client.set_history_enabled(True)  # re-enabled, then the backend restarts
             restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+            restarted.set_history_enabled(True)
             self.assertTrue(restarted.profiles.snapshot()["historyClearPending"])  # warning still shown
             restarted._start_session({"name": "CH#13", "country": "CH"}, None)
             restarted._finish_session()  # nothing new recorded while it is outstanding
@@ -202,6 +213,112 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.store.pending_path))
         self.assertEqual(ProfileStore(self.store.path).history, [])
         self.assertFalse(ProfileStore(self.store.path).history_clear_pending)
+
+    def test_nothing_recorded_before_the_panel_gives_the_history_choice(self):
+        fresh = ProtonClient(lambda t, d: None, self.store)  # backend just started
+        target = {"targetType": "country", "country": "SE", "features": []}
+        fresh._remember_recent({"target": target}, {"name": "SE#1", "country": "SE"})
+        fresh._start_session({"name": "SE#1", "country": "SE"}, None)
+        fresh._finish_session()
+        stored = ProfileStore(self.store.path)
+        self.assertEqual((stored.history, stored.recents), ([], []))
+
+    def test_recents_are_history_too(self):
+        target = {"targetType": "country", "country": "SE", "features": []}
+        self.client._remember_recent({"target": target}, {"name": "SE#1", "country": "SE"})
+        self.assertEqual(len(ProfileStore(self.store.path).recents), 1)
+        self.client.set_history_enabled(False)  # turning history off clears recents too
+        self.assertEqual(ProfileStore(self.store.path).recents, [])
+        self.client._remember_recent({"target": target}, {"name": "SE#1", "country": "SE"})
+        self.assertEqual(ProfileStore(self.store.path).recents, [])  # and none are kept while off
+        self.client.set_history_enabled(True)
+        self.client._remember_recent({"target": target}, {"name": "SE#1", "country": "SE"})
+        self.client.clear_history()  # "Clear history" clears them as well
+        self.assertEqual(ProfileStore(self.store.path).recents, [])
+
+    def test_clear_history_drops_the_connection_that_is_up(self):
+        self.client._start_session({"name": "CH#1", "country": "CH"}, None)
+        self.client.clear_history()  # its start lies before the clear
+        self.client._finish_session()
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+        self.client._start_session({"name": "CH#2", "country": "CH"}, None)
+        self.client._finish_session()
+        self.assertEqual([h["server"] for h in ProfileStore(self.store.path).history], ["CH#2"])
+
+    def test_failed_marker_rewrite_removes_it_so_a_cleared_connection_stays_unsaved(self):
+        from unittest import mock
+        import proton_client
+        self._feed(self.client, 2)  # connected, history on: marker says it may be saved
+        real_replace = os.replace
+        def failing(src, dst, *a, **k):
+            if dst.endswith(proton_client.SESSION_MARKER):
+                raise OSError(28, "No space left on device")
+            return real_replace(src, dst, *a, **k)
+        with mock.patch("os.replace", side_effect=failing):
+            self.client.clear_history()
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, proton_client.SESSION_MARKER)))
+        restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+        self._feed(restarted, 2, initial=True)
+        restarted.set_history_enabled(True)
+        self._feed(restarted, 0)
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+
+    def test_pending_deletion_survives_an_unwritable_config_folder(self):
+        from unittest import mock
+        folder = os.path.join(self.tmp.name, "config")  # apart from the runtime folder
+        os.makedirs(folder)
+        self.store = ProfileStore(os.path.join(folder, "state.json"))
+        self.client = ProtonClient(lambda t, d: None, self.store)
+        self.client.set_history_enabled(True)
+        self.client._start_session({"name": "SE#1", "country": "SE"}, None)
+        self.client._finish_session()
+        with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
+            os.chmod(folder, 0o500)
+            try:
+                with self.assertRaises(ProtocolError) as ctx:
+                    self.client.set_history_enabled(False)
+            finally:
+                os.chmod(folder, 0o700)
+            self.assertIn("will be retried", ctx.exception.message)  # noted in the runtime folder
+            self.client.set_history_enabled(True)
+            restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+            restarted.set_history_enabled(True)
+            self.assertTrue(restarted.profiles.history_clear_pending)
+        asyncio.run(restarted.snapshot())
+        self.assertFalse(restarted.profiles.history_clear_pending)
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+
+    def test_second_backend_respects_another_ones_deletion(self):
+        import time as _time
+        from unittest import mock
+        other = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+        other.set_history_enabled(True)
+        other._start_session({"name": "NL#2", "country": "NL"}, None)
+        other._session["start"] = int(_time.time()) - 60  # began a minute ago
+        with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
+            with self.assertRaises(ProtocolError):
+                self.client.set_history_enabled(False)  # deletion pending (marker on disk)
+        other._finish_session()  # the other backend must not write meanwhile
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+        self.client.set_history_enabled(True)  # this one finishes the deletion
+        self.assertFalse(self.store.history_clear_pending)
+        other._start_session({"name": "CH#1", "country": "CH"}, None)
+        other._session["start"] = int(_time.time()) - 60
+        self.client.clear_history()  # "Clear history" in this backend
+        other.profiles.history_clear_pending = False
+        other._finish_session()  # began before the clear: never saved, by any backend
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+
+    def test_history_off_at_startup_keeps_backups_unless_a_deletion_is_pending(self):
+        backup = self.store.path + ".corrupt"
+        with open(backup, "w") as fh:
+            fh.write("{damaged favorites")
+        restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+        restarted.set_history_enabled(False)  # the panel re-applies "off" after a restart
+        self.assertTrue(os.path.exists(backup))
+        restarted.set_history_enabled(True)
+        restarted.set_history_enabled(False)  # the user turns it off: backups go
+        self.assertFalse(os.path.exists(backup))
 
     def test_session_marker_round_trip(self):
         import proton_client
@@ -216,8 +333,11 @@ class SessionTests(unittest.TestCase):
             proton_client._write_session_marker("CH#12", 1_700_000_000_000, False)
             self.assertEqual(proton_client._read_session_marker("CH#12"), (1_700_000_000_000, False))
             with open(path, "w") as fh:
-                fh.write('{"server": "CH#12", "sinceMs": 1700000000000}')  # written by an older release
-            self.assertEqual(proton_client._read_session_marker("CH#12"), (1_700_000_000_000, False))
+                fh.write('{"server": "CH#12", "sinceMs": 1700000000000}')  # older release: names the server
+            self.assertEqual(proton_client._read_session_marker("CH#12"), (0, False))  # unknown: never saved
+            proton_client._write_session_marker("CH#12", 1_700_000_000_000, False)
+            with open(path) as fh:
+                self.assertNotIn("CH#12", fh.read())  # the server is not named on disk
             with open(path, "w") as fh:
                 fh.write("[1, 2]")
             self.assertEqual(proton_client._read_session_marker("CH#12"), (0, False))

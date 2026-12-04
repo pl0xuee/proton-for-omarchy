@@ -49,7 +49,7 @@ The restart loads the new panel files. When a new release is out, the Home tab s
 3. Optional: delete the favorites and history file, and any backups of it, with `rm -f ~/.config/omarchy/proton-for-omarchy-state.json*`.
 4. Optional: if you installed Proton VPN only for this plugin, run `sudo systemctl disable --now proton.VPN.service` and `sudo pacman -Rns proton-vpn-cli`.
 
-The plugin changes no system files. Its only writes are the favorites file above (with a small `.lock` file next to it, plus a `.corrupt` backup if it ever finds that file damaged; clearing or turning off connection history deletes those backups too (including any favorites in them), since they can hold old history. An empty `.history-clear-pending` file marks a history deletion that has not finished yet, so it is retried even after a restart, and is removed once it succeeds) and two small per-session markers in `$XDG_RUNTIME_DIR` (startup connect, and when the current connection started and whether it may be saved to history), which are cleared at logout. Proton VPN settings belong to Proton's own config, which is kept so the Proton app still works.
+The plugin changes no system files. Its only writes are the favorites file above (with a small `.lock` file next to it, plus a `.corrupt` backup if it ever finds that file damaged; clearing or turning off connection history deletes those backups too (including any favorites in them), since they can hold old history. An empty `.history-clear-pending` file marks a history deletion that has not finished yet, so it is retried even after a restart, and is removed once it succeeds; if the config folder cannot be written, the same marker goes to `$XDG_RUNTIME_DIR` instead) and two small per-session markers in `$XDG_RUNTIME_DIR` (startup connect, and when the current connection started and whether it may be saved to history), which are cleared at logout. Proton VPN settings belong to Proton's own config, which is kept so the Proton app still works.
 
 ## Permissions and system changes
 
@@ -115,7 +115,7 @@ Set these from the panel's Settings tab, or in the bar widget settings:
 - `connectOnStartup`: `off`, `fastest` or `last`. Connects once per login session when you sign in to your desktop, retrying for about a minute while the network comes up. Shell reloads never reconnect.
 - `showCountryCode`: show the country code next to the icon while connected
 - `connectedIconTint`: `accent`, `foreground` or `semantic` (the theme's green)
-- `showNotifications`: desktop notifications on connect, disconnect and errors
+- `showNotifications`: desktop notifications on connect, disconnect and errors (sent as transient while connection history is off, so the shell does not keep them in its notification history)
 - `bandwidthPolling`: live traffic speed while the panel is open
 - `autoRefreshServers`: refresh server loads in the background
 - `checkForUpdates`: check GitHub for a newer release twice a day (default on)
@@ -128,6 +128,7 @@ Set these from the panel's Settings tab, or in the bar widget settings:
 - Apart from Proton, the plugin's only network request is the optional update check: an anonymous HTTPS request to the GitHub releases API, from which it reads only the version tag. Turn it off with `checkForUpdates`. There are no IP lookups. The VPN IP shown comes from Proton's connection details or server list, and your real IP is never displayed.
 - Ping sort opens a plain TCP connection to Proton servers' own addresses from the server list, and only when you pick it.
 - Favorites, recents and the connection history (server, start and end time, data used) are stored in `~/.config/omarchy/proton-for-omarchy-state.json`, which is written atomically with `0600` permissions. Nothing in it leaves your computer.
+- **Keep connection history** covers everything about where and when you connect: the history list and the recents on Home. With it off, neither is kept, and turning it off deletes both, including the connection that is up at the time. If the deletion cannot finish (for example the file is unreadable), Settings says so, nothing new is recorded, and it is retried, even after a restart, until it succeeds. With **Connect when you log in** set to the last server and history off, the plugin has no last server to use and connects to the fastest one.
 
 ## Troubleshooting
 

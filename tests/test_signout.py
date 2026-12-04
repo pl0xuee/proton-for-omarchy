@@ -3,6 +3,7 @@ import asyncio
 import inspect
 import json
 import shutil
+import stat
 import os
 import sys
 import tempfile
@@ -791,8 +792,8 @@ class SignOutTests(unittest.TestCase):
 
             async def remove_persistence(self):
                 log.append("record removed")
-                if os.path.exists(record_file):
-                    os.unlink(record_file)
+                # As Proton's: removed in a worker thread.
+                await asyncio.get_running_loop().run_in_executor(None, self._connection_persistence.remove)
                 self._unique_id = None  # it removes the NetworkManager profile too
                 for hook in after_remove:
                     hook()
@@ -1306,7 +1307,7 @@ class SignOutTests(unittest.TestCase):
         # plugin leaves that record as it is and claims nothing.
         from unittest import mock
         path = os.path.join(self.record_dir, "connection_persistence.json")
-        theirs = "11111111-2222-3333-4444-555555555555"
+        theirs = "99999999-8888-7777-6666-555555555555"
         for when in ("between the check and the write", "an ownerless one already there"):
             with self.subTest(when=when):
                 if os.path.exists(path):
@@ -1345,6 +1346,208 @@ class SignOutTests(unittest.TestCase):
                 open(os.path.join(self.sys_net, "pvpnksintrf0"), "w").close()
                 self.assertTrue(real.protections.left_by_other_client())
                 os.unlink(os.path.join(self.sys_net, "pvpnksintrf0"))
+    def foreign_record(self, connection_id, later=0):
+        """Another client's save, in place (as Proton's), its time moved on so it
+        is told apart from the record it replaced even on a coarse clock."""
+        path = self.left_behind(connection_id, device=None) or os.path.join(
+            self.record_dir, "connection_persistence.json")
+        if later:
+            os.utime(path, (time.time() + later, time.time() + later))
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def test_the_plugins_record_write_is_checked_at_the_write_itself(self):
+        # Connecting from the panel over another client's leftover record (the
+        # step may replace exactly that record). Another client saves its own
+        # connection at the very moment of the plugin's write: just before it,
+        # while the plugin's record is in place, or both, or it removes its record
+        # meanwhile. The plugin's write never overwrites that client's save.
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        for case in ("saved just before", "saved while the plugin's is in place",
+                     "saved before and during", "removed while the plugin's is in place"):
+            with self.subTest(case=case):
+                if os.path.exists(path):
+                    os.unlink(path)
+                self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+                real = self.real_connector()
+                connection = real.Connection()
+                real.protections.note(connection)  # the leftover record is its baseline
+                connection._unique_id = None
+                calls, expected = [], {}
+                real_exchange = proton_client._exchange
+
+                def exchange(a, b):
+                    calls.append(a)
+                    if len(calls) == 1 and case != "saved while the plugin's is in place":
+                        expected["bytes"] = self.foreign_record("bbbbbbbb-0000-0000-0000-000000000002", later=5)
+                    real_exchange(a, b)
+                    if len(calls) == 1 and case in ("saved while the plugin's is in place", "saved before and during"):
+                        expected["bytes"] = self.foreign_record("cccccccc-0000-0000-0000-000000000003", later=9)
+                    if len(calls) == 1 and case == "removed while the plugin's is in place":
+                        os.unlink(path)
+                error = real.states.Error(real.states.StateContext(
+                    event=real.events.Timeout(real.events.EventContext(connection=connection)),
+                    connection=connection))
+                with mock.patch.object(proton_client, "_exchange", exchange):
+                    real.run(real.connector._update_state(error))
+                if case == "removed while the plugin's is in place":
+                    self.assertFalse(os.path.exists(path))
+                else:
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), expected["bytes"])
+                    self.assertFalse(real.protections._own_empty(real.protections._record()))
+                self.assertEqual([n for n in os.listdir(self.record_dir) if n.endswith(".tmp")], [])
+
+    def test_the_plugins_record_write_replaces_the_record_its_step_may_replace(self):
+        # The same connect from the panel, nobody else writing: the plugin's
+        # connection takes the record over, and its later rewrite replaces its own.
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+        real = self.real_connector()
+        connection = real.Connection()
+        connection._unique_id = "dddddddd-0000-0000-0000-000000000004"
+        real.protections.note(connection)
+        for _ in range(2):
+            error = real.states.Error(real.states.StateContext(
+                event=real.events.Timeout(real.events.EventContext(connection=connection)),
+                connection=connection))
+            real.run(real.connector._update_state(error))
+            with open(path) as fh:
+                self.assertEqual(json.load(fh)["connection_id"], "dddddddd-0000-0000-0000-000000000004")
+        self.assertEqual([n for n in os.listdir(self.record_dir) if n.endswith(".tmp")], [])
+
+    def test_the_plugins_record_removal_is_checked_on_the_record_it_takes_out(self):
+        # The plugin's own disconnect: another client saves its connection just as
+        # the plugin removes the record, either just before the removal or while
+        # the record is taken out. That client's record stays.
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        for case in ("saved just before", "saved while it is taken out", "nobody else"):
+            with self.subTest(case=case):
+                real = self.real_connector(on_record=True, owned=True)
+                expected = {}
+                real_side, real_read = proton_client._side_path, proton_client._read_record_file
+
+                def side(p):
+                    if case == "saved just before" and not expected:
+                        expected["bytes"] = self.foreign_record("bbbbbbbb-0000-0000-0000-000000000002", later=5)
+                    return real_side(p)
+
+                def read(p):
+                    if case == "saved while it is taken out" and p != path and not expected:
+                        expected["bytes"] = self.foreign_record("cccccccc-0000-0000-0000-000000000003", later=9)
+                    return real_read(p)
+                with mock.patch.object(proton_client, "_side_path", side), \
+                        mock.patch.object(proton_client, "_read_record_file", read):
+                    real.disconnected_elsewhere()  # Proton's tear-down of the plugin's connection
+                if case == "nobody else":
+                    self.assertFalse(os.path.exists(path))
+                else:
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), expected["bytes"])
+                self.assertEqual([n for n in os.listdir(self.record_dir) if n.endswith(".tmp")], [])
+                if os.path.exists(path):
+                    os.unlink(path)
+
+    def test_record_writes_and_removals_never_lose_another_clients_record(self):
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: [n for n in os.listdir(self.record_dir) if n.endswith(".tmp")]
+        theirs = self.foreign_record("bbbbbbbb-0000-0000-0000-000000000002")
+        yes, no = (lambda d, m: True), (lambda d, m: False)
+
+        def broken(d, m):
+            raise RuntimeError("cannot tell")
+        # No record: created in one step, on any filesystem (no exchange, no link).
+        os.unlink(path)
+        with mock.patch.object(proton_client, "_renameat2", side_effect=OSError(38, "ENOSYS")):
+            self.assertTrue(proton_client._swap_in_record(path, b'{"connection_id": "x"}', no))
+            # Over a record, without renameat2: left as it is.
+            self.assertFalse(proton_client._swap_in_record(path, b"mine", yes))
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b'{"connection_id": "x"}')
+        # A check that fails: the record goes back.
+        self.foreign_record("bbbbbbbb-0000-0000-0000-000000000002")
+        self.assertFalse(proton_client._swap_in_record(path, b"mine", broken))
+        self.assertFalse(proton_client._take_out_record(path, broken))
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), theirs)
+        self.assertEqual(leftovers(), [])
+        # Its file mode is kept, as Proton's in-place write keeps it.
+        os.chmod(path, 0o640)
+        self.assertTrue(proton_client._swap_in_record(path, b"mine", yes))
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+        # A symlink at the record's path is left alone.
+        os.unlink(path)
+        os.symlink(os.path.join(self.record_dir, "elsewhere.json"), path)
+        self.assertFalse(proton_client._swap_in_record(path, b"mine", yes))
+        self.assertTrue(os.path.islink(path))
+        os.unlink(path)
+        self.assertEqual(leftovers(), [])
+        # Putting it back fails after the swap: the other record is kept aside,
+        # never deleted, and goes back at the next start once nobody uses it.
+        self.foreign_record("bbbbbbbb-0000-0000-0000-000000000002")
+        real_exchange, calls = proton_client._exchange, []
+
+        def exchange(a, b):
+            calls.append(a)
+            if len(calls) == 2:
+                raise OSError(5, "EIO")
+            real_exchange(a, b)
+        with mock.patch.object(proton_client, "_exchange", exchange):
+            with self.assertRaises(OSError):
+                proton_client._swap_in_record(path, b"mine", no)
+        kept = leftovers()
+        self.assertEqual(len(kept), 1)
+        with open(os.path.join(self.record_dir, kept[0]), "rb") as fh:
+            self.assertEqual(fh.read(), theirs)
+
+    def dead_pid(self):
+        pid = 4000000
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return pid
+            except OSError:
+                pass
+            pid += 1
+
+    def test_a_record_set_aside_by_a_plugin_that_was_killed_goes_back(self):
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        theirs = self.foreign_record("bbbbbbbb-0000-0000-0000-000000000002")
+        os.unlink(path)
+        dead = self.dead_pid()
+        aside = f"{path}.{dead}.0123456789abcdef.tmp"
+        live = f"{path}.{os.getppid()}.0123456789abcdef.tmp"
+        with open(aside, "wb") as fh:
+            fh.write(theirs)
+        with open(live, "wb") as fh:
+            fh.write(theirs)
+        proton_client._recover_side_records(path)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), theirs)  # no record there: put back
+        self.assertFalse(os.path.exists(aside))
+        self.assertTrue(os.path.exists(live))  # its process still runs
+        os.unlink(live)
+        # A newer record is there: the older one goes.
+        with open(aside, "wb") as fh:
+            fh.write(b'{"connection_id": "old"}')
+        os.utime(aside, (time.time() - 60, time.time() - 60))
+        proton_client._recover_side_records(path)
+        self.assertFalse(os.path.exists(aside))
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), theirs)
+        # The plugin's own bytes are never put back.
+        os.unlink(path)
+        note_owned("eeeeeeee-0000-0000-0000-000000000005")
+        with open(aside, "w") as fh:
+            json.dump({"connection_id": "eeeeeeee-0000-0000-0000-000000000005"}, fh)
+        proton_client._recover_side_records(path)
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(aside))
+
     def test_the_plugins_ownerless_write_replaces_a_record_from_before_this_boot(self):
         path = self.write_record("11111111-2222-3333-4444-555555555555")
         os.utime(path, (time.time() - 600, time.time() - 600))

@@ -12,6 +12,7 @@ straight into the API call and the local references are dropped.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import inspect
 import ipaddress
@@ -661,7 +662,7 @@ class _SharedProtections:
                 (record[1] and record[1] in (self._id_of(connection, entry), _connection_id(connection)))
                 or self._own_empty(record)):
             # Its own write: naming this connection, or naming none and bound to
-            # the plugin's own write (_own_write). Any other is left unresolved.
+            # the plugin's own ownerless write (_own_write). Any other is left unresolved.
             entry["record"], entry["removed"] = record, False
 
     def _another_client_involved(self) -> bool:
@@ -694,14 +695,47 @@ class _SharedProtections:
                         step = self._rebasing(step, guard, connection, name == "remove_persistence")
                     _shadow(connection, name, step, undo)
             persistence = getattr(connection, "_connection_persistence", None)
-            save = getattr(persistence, "save", None) if persistence is not None else None
-            if callable(save):
-                def bound_save(params, _save=save, _persistence=persistence):
-                    if _own_write(_persistence, params):
-                        return None
-                    return _save(params)
-                _shadow(persistence, "save", bound_save, undo)
+            if persistence is not None:
+                self._bind_record_writes(persistence, connection, undo)
         return guard
+
+    def _bind_record_writes(self, persistence, connection, undo: list) -> None:
+        """The record is written and removed for this connection only over a record
+        the step may replace, decided on that very record at the write itself
+        (_swap_in_record, _take_out_record), never on an earlier look at the path."""
+        def replaceable(record: tuple) -> bool:
+            written = record[2] if record[0] == "valid" else record[1]
+            if not _this_boot(written):
+                return True  # from before this boot: nobody's connection now
+            if record[0] != "valid":
+                return False  # being written, or broken: whose it is is unknown
+            entry = self._entry(connection)
+            if entry is not None and entry.get("record") == record:
+                return True  # unchanged since this connection appeared, or its own last write
+            return bool(record[1]) and record[1] in self._own_ids(connection)
+
+        save = getattr(persistence, "save", None)
+        if callable(save):
+            def bound_save(params, _save=save):
+                if _own_write(persistence, params, replaceable):
+                    return None
+                return _save(params)
+            _shadow(persistence, "save", bound_save, undo)
+        remove = getattr(persistence, "remove", None)
+        if callable(remove):
+            def bound_remove(_remove=remove):
+                if _own_remove(persistence, replaceable):
+                    return None
+                return _remove()
+            _shadow(persistence, "remove", bound_remove, undo)
+
+    def _own_ids(self, connection) -> set:
+        """Ids of connections the plugin brought up (this one, and those before it
+        on a server switch), and the one its marker names."""
+        ids = {_connection_id(connection), self._id_of(connection), _read_owned_id()}
+        ids.update(_connection_id(c) for c in list(self._own))
+        ids.discard("")
+        return ids
 
     def _rebasing(self, step, guard: _StepGuard, connection, removed: bool):
         async def call(*args, **kwargs):
@@ -720,6 +754,12 @@ class _SharedProtections:
                 self._persistence = ConnectionPersistence()
             except Exception:  # noqa: BLE001
                 log.warning("Proton's connection record cannot be found")
+        record_path = getattr(self._persistence, "_connection_file_path", None)
+        if isinstance(record_path, str):
+            try:
+                _recover_side_records(record_path)
+            except Exception:  # noqa: BLE001
+                log.warning("could not look for set-aside connection records")
         update = connector._update_state
 
         async def update_state(state, *args, **kwargs):
@@ -1173,72 +1213,302 @@ def _own_empty_record(record: tuple, path) -> bool:
     return mtime == record[2] and hashlib.sha256(data).hexdigest() == written["sha256"]
 
 
-def _own_write(persistence, params) -> bool:
-    """The plugin's own write of a record naming no connection, in place of
-    Proton's save (the same JSON, written the same way, in the same worker
-    thread) with one more key Proton's reader skips: a random value. The write is
-    noted (its bytes' hash) before it happens, so the record is bound to that very
-    write, never to whatever the file holds when read back. A record naming a
-    connection is bound by its id, and a save that is not Proton's own (another
-    library version) is left to it: such records stay unclaimed. True when the
-    save is handled here: written, or left to another client's newer record."""
-    named = getattr(params, "connection_id", None)
-    if isinstance(named, str) and named:
-        return False
+def _proton_record_path(persistence, method: str) -> str:
+    """The record's path when this persistence object's `method` is Proton's own
+    (so the plugin can do exactly what it does); "" for another library version."""
     try:
         from proton.vpn.connection.persistence import ConnectionPersistence
     except Exception:  # noqa: BLE001
-        return False
+        return ""
     path = getattr(persistence, "_connection_file_path", None)
-    if getattr(type(persistence), "save", None) is not ConnectionPersistence.save or not isinstance(path, str):
+    if getattr(type(persistence), method, None) is not getattr(ConnectionPersistence, method, None) \
+            or not isinstance(path, str):
+        return ""
+    return path
+
+
+def _record_from_bytes(data: bytes, mtime: int) -> tuple:
+    """A record's bytes read as _SharedProtections._record reads the file."""
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+        current = parsed.get("connection_id") if isinstance(parsed, dict) else None
+    except Exception:  # noqa: BLE001
+        return ("partial", mtime, len(data))
+    return ("valid", current if isinstance(current, str) else "", mtime)
+
+
+def _own_bytes(data: bytes, written) -> bool:
+    """Whether these are the exact bytes of the plugin's own ownerless write."""
+    return isinstance(written, dict) and isinstance(written.get("sha256"), str) \
+        and hashlib.sha256(data).hexdigest() == written["sha256"]
+
+
+def _own_write(persistence, params, replaceable) -> bool:
+    """The plugin's own record write, in place of Proton's save (the same JSON, in
+    the same worker thread). It replaces only no record, or one `replaceable`
+    accepts (or the plugin's own ownerless write), decided on the record it
+    actually replaces (_swap_in_record): another client's record, saved at any
+    moment before, stays. A record naming no connection carries one more key,
+    which Proton's reader skips: a random value, whose bytes' hash is noted before
+    the write, so it is bound to that very write. True when the save is handled
+    here (written or left); False leaves it to a save that is not Proton's own
+    (another library version), and such records stay unclaimed."""
+    path = _proton_record_path(persistence, "save")
+    if not path:
         return False
     body = dict(params.to_dict())
-    body[OWN_WRITE_KEY] = secrets.token_hex(16)
+    named = body.get("connection_id")
+    ownerless = not (isinstance(named, str) and named)
+    if ownerless:
+        body[OWN_WRITE_KEY] = secrets.token_hex(16)
     data = json.dumps(body).encode("utf-8")
     with _MARKER_LOCK:
-        if not _replaceable_by_own_write(path):
-            # Rewritten since this step's check (another client saved its
-            # connection meanwhile), or unreadable: left as it is, and unclaimed.
-            log.info("left the connection record to the client that wrote it")
-            return True
-        marker = {"empty": {"sha256": hashlib.sha256(data).hexdigest()}}
-        owned = _read_owned_id()
-        if owned:
-            marker["id"] = owned
-        _write_marker(marker)
-        with open(path, "wb") as fh:  # as Proton's save: in place
-            fh.write(data)
+        earlier = _read_marker().get("empty")
+        if ownerless:
+            marker = {"empty": {"sha256": hashlib.sha256(data).hexdigest()}}
+            owned = _read_owned_id()
+            if owned:
+                marker["id"] = owned
+            _write_marker(marker)
+    try:
+        placed = _swap_in_record(
+            path, data, lambda old, mtime: _own_bytes(old, earlier)
+            or replaceable(_record_from_bytes(old, mtime)))
+    except OSError as exc:
+        log.warning("left the connection record as it is: %s", type(exc).__name__)
+        placed = False
+    if not placed:
+        log.info("left the connection record to the client that wrote it")
     return True
 
 
-def _replaceable_by_own_write(path: str) -> bool:
-    """Right before the plugin's own ownerless write: whether the record there is
-    one it may replace. None, its own earlier write, one naming the plugin's
-    connection, or one from before this boot; never another client's that landed
-    after the step's check, nor one that cannot be read."""
+def _own_remove(persistence, replaceable) -> bool:
+    """The plugin's own record removal, in place of Proton's: only a record
+    `replaceable` accepts (or its own ownerless write), decided on the record it
+    actually takes out (_take_out_record). False leaves it to a removal that is
+    not Proton's own."""
+    path = _proton_record_path(persistence, "remove")
+    if not path:
+        return False
+    earlier = _read_marker().get("empty")
     try:
-        os.stat(path)
+        removed = _take_out_record(
+            path, lambda old, mtime: _own_bytes(old, earlier) or replaceable(_record_from_bytes(old, mtime)))
+    except OSError as exc:
+        log.warning("left the connection record as it is: %s", type(exc).__name__)
+        removed = False
+    if not removed:
+        log.info("left the connection record to the client that wrote it")
+    return True
+
+
+RENAME_NOREPLACE, RENAME_EXCHANGE = 1, 2
+_renameat2_fn = None
+
+
+def _renameat2(a: str, b: str, flags: int) -> None:
+    """renameat2(2): RENAME_EXCHANGE swaps two paths' files in one step;
+    RENAME_NOREPLACE moves a file only to a path where nothing is. OSError
+    (ENOSYS, EINVAL) where the C library or the filesystem has no such thing."""
+    global _renameat2_fn
+    import ctypes
+    if _renameat2_fn is None:
+        try:
+            fn = ctypes.CDLL(None, use_errno=True).renameat2
+        except (AttributeError, OSError) as exc:
+            raise OSError(errno.ENOSYS, "renameat2 is not available") from exc
+        fn.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        fn.restype = ctypes.c_int
+        _renameat2_fn = fn
+    if _renameat2_fn(-100, os.fsencode(a), -100, os.fsencode(b), flags) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), b)
+
+
+def _exchange(a: str, b: str) -> None:
+    _renameat2(a, b, RENAME_EXCHANGE)
+
+
+def _put_back(side: str, path: str) -> bool:
+    """Move a record set aside back to its path, only if no record is there now
+    (one written meanwhile is newer). True if it went back."""
+    try:
+        _renameat2(side, path, RENAME_NOREPLACE)
+        return True
+    except FileExistsError:
+        return False
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+            raise
+    os.link(side, path)  # FileExistsError: a newer record is there
+    _unlink_quietly(side)
+    return True
+
+
+def _unlink_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
     except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    current = _read_record_file(path)
-    if current is None:
-        return False
-    data, mtime, _size = current
-    if not _this_boot(mtime):
-        return True
+        pass
+    except OSError as exc:
+        log.warning("could not remove a set-aside record: %s", type(exc).__name__)
+
+
+SIDE_SUFFIX = ".tmp"
+
+
+def _side_path(path: str) -> str:
+    return f"{path}.{os.getpid()}.{secrets.token_hex(8)}{SIDE_SUFFIX}"
+
+
+def _swap_in_record(path: str, data: bytes, may_replace) -> bool:
+    """Put `data` at the record's path: created there only if no record is (in
+    one step), or swapped in for the current one in one step (renameat2), then
+    checked on the very file it replaced, `may_replace(bytes, mtime)`. One that
+    is not the plugin's to replace is swapped straight back; if another client
+    wrote while the plugin's was in place, that write, the newest, is the one
+    left. A record set aside is never deleted unless it is known to be
+    replaceable or superseded: on any failure it is kept, and put back at the
+    next start (_recover_side_records). True if `data` stays."""
     try:
-        parsed = json.loads(data.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        current = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666)
+        except FileExistsError:
+            current = os.lstat(path)  # written meanwhile: decided like any other
+        else:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            return True
+    if not stat.S_ISREG(current.st_mode):
+        return False  # a symlink or a directory: left as it is
+    side = _side_path(path)
+    fd = os.open(side, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    holds = "disposable"  # what `side` holds: the plugin's bytes so far
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), stat.S_IMODE(current.st_mode))  # as Proton's in-place write keeps it
+            fh.write(data)
+        try:
+            _exchange(side, path)
+        except FileNotFoundError:
+            return False  # removed meanwhile, by the client whose it was
+        except OSError as exc:
+            log.warning("left the connection record as it is: %s", type(exc).__name__)
+            return False  # no swapping in one step here (the filesystem, the C library)
+        holds = "replaced"
+        old = _read_record_file(side)
+        try:
+            replaceable = old is not None and bool(may_replace(old[0], old[1]))
+        except Exception:  # noqa: BLE001 - whose it is cannot be told: it stays
+            replaceable = False
+        if replaceable:
+            holds = "disposable"
+            return True
+        try:
+            _exchange(side, path)  # not the plugin's to replace: back it goes
+        except FileNotFoundError:
+            holds = "disposable"
+            return False  # removed meanwhile, by the client whose it was: it stays removed
+        holds = "plugin's, or newer"
+        back = _read_record_file(side)
+        if back is not None and back[0] == data:
+            holds = "disposable"
+            return False
+        _exchange(side, path)  # another client wrote while the plugin's was in place: newest
+        holds = "disposable"
         return False
-    named = parsed.get("connection_id") if isinstance(parsed, dict) else None
-    if isinstance(named, str) and named:
-        return named == _read_owned_id()
-    if named is not None or not isinstance(parsed, dict):
+    finally:
+        if holds == "disposable":
+            _unlink_quietly(side)
+        else:
+            log.warning("kept a connection record aside, to be put back at the next start")
+
+
+def _take_out_record(path: str, may_remove) -> bool:
+    """Remove the record only if `may_remove(bytes, mtime)` accepts the very file
+    taken out (moved aside in one step). One that is not the plugin's to remove
+    goes back (renameat2 RENAME_NOREPLACE), unless another client has written a
+    newer one meanwhile. On any failure it is kept, and put back at the next
+    start. True if the record is gone."""
+    side = _side_path(path)
+    try:
+        os.rename(path, side)
+    except FileNotFoundError:
+        return True  # nothing to remove
+    holds = "taken"
+    try:
+        taken = _read_record_file(side)
+        try:
+            removable = taken is not None and bool(may_remove(taken[0], taken[1]))
+        except Exception:  # noqa: BLE001
+            removable = False
+        if removable:
+            holds = "disposable"
+            return True
+        try:
+            if _put_back(side, path):
+                holds = "back"
+                return False
+        except FileExistsError:
+            pass
+        holds = "disposable"  # a newer record is there now: the older one goes
         return False
-    written = _read_marker().get("empty")
-    return isinstance(written, dict) and hashlib.sha256(data).hexdigest() == written.get("sha256")
+    finally:
+        if holds == "disposable":
+            if os.path.isdir(side) and not os.path.islink(side):
+                log.warning("left a set-aside directory in place of a record: %s", os.path.basename(side))
+            else:
+                _unlink_quietly(side)
+        elif holds == "taken":
+            log.warning("kept a connection record aside, to be put back at the next start")
+
+
+def _recover_side_records(path: str) -> None:
+    """A record set aside by a plugin process that has gone (killed mid-write):
+    put back while no record is there, unless it is the plugin's own; dropped once
+    a newer record is there. One still in use by a live process is left."""
+    directory, name = os.path.split(path)
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return
+    for entry in entries:
+        if not (entry.startswith(name + ".") and entry.endswith(SIDE_SUFFIX)):
+            continue
+        parts = entry[len(name) + 1:-len(SIDE_SUFFIX)].split(".")
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)
+            continue  # still running
+        except ProcessLookupError:
+            pass
+        except OSError:
+            continue
+        side = os.path.join(directory, entry)
+        try:
+            kept = os.lstat(side)
+            if not stat.S_ISREG(kept.st_mode):
+                continue
+            found = _read_record_file(side)
+            own = found is not None and (
+                _own_bytes(found[0], _read_marker().get("empty"))
+                or (lambda r: r[0] == "valid" and bool(r[1]) and r[1] == _read_owned_id())(
+                    _record_from_bytes(found[0], found[1])))
+            if own:
+                _unlink_quietly(side)
+            elif not os.path.lexists(path):
+                if not _put_back(side, path):
+                    _unlink_quietly(side)
+            elif os.lstat(path).st_mtime_ns >= kept.st_mtime_ns:
+                _unlink_quietly(side)  # a newer record is there
+        except OSError as exc:
+            log.warning("could not put back a set-aside record: %s", type(exc).__name__)
 
 
 def _write_owned_id(connection_id: str) -> None:

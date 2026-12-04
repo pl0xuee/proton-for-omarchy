@@ -122,6 +122,17 @@ def _logout_this_session_only(api):
     return restore
 
 
+# Every Proton VPN tunnel (WireGuard, OpenVPN, Stealth), whichever client started
+# it, runs on this one NetworkManager device, so it shows a tunnel the process's
+# own connector does not know about (one the official app started later).
+TUNNEL_DEVICE = "proton0"
+SYS_NET = "/sys/class/net"
+
+
+def _tunnel_device_up() -> bool:
+    return os.path.lexists(os.path.join(SYS_NET, TUNNEL_DEVICE))
+
+
 OWNED_MARKER = "proton-for-omarchy-owned.json"
 
 
@@ -1063,6 +1074,8 @@ class ProtonClient:
             raise ProtocolError("timeout", "Proton's servers did not answer in time") from exc
         except Exception as exc:  # noqa: BLE001
             raise ProtocolError("connect_failed", _error_text(exc)) from exc
+        if wait_for_network:
+            self._require_no_tunnel()  # and once more after fetching the certificate
         old_conn = self.connector.current_connection
         self.pending_target = {"target": resolved, "server": logical.name}
         waiter = asyncio.ensure_future(self._wait_state({2}, CONNECT_TIMEOUT, old_conn))
@@ -1097,7 +1110,10 @@ class ProtonClient:
         return {"server": logical.name}
 
     def _require_no_tunnel(self) -> None:
-        if self.connector.is_connection_active:
+        """Connect at login only into no tunnel at all: neither one this process's
+        connector knows nor one another client (the official app) brought up on
+        Proton's tunnel device, which a new connection would take over."""
+        if self.connector.is_connection_active or _tunnel_device_up():
             raise ProtocolError("already_connected", "A VPN connection is already up")
 
     def _remember_recent(self, pending: dict, server: dict | None) -> None:

@@ -71,6 +71,10 @@ class SignOutTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self._runtime = os.environ.get("XDG_RUNTIME_DIR")
         os.environ["XDG_RUNTIME_DIR"] = self.tmp.name
+        self.sys_net = os.path.join(self.tmp.name, "net")  # stands in for /sys/class/net
+        os.makedirs(self.sys_net)
+        self._sys_net = getattr(proton_client, "SYS_NET", None)
+        proton_client.SYS_NET = self.sys_net
         self.settings = os.path.join(self.tmp.name, "settings.json")
         with open(self.settings, "w") as fh:
             fh.write('{"killswitch": 1}')
@@ -86,6 +90,8 @@ class SignOutTests(unittest.TestCase):
         self.client.disconnect = disconnect
 
     def tearDown(self):
+        if self._sys_net is not None:
+            proton_client.SYS_NET = self._sys_net
         if self._runtime is None:
             os.environ.pop("XDG_RUNTIME_DIR", None)
         else:
@@ -138,6 +144,52 @@ class SignOutTests(unittest.TestCase):
         self.persistence.delete()  # Proton's own behaviour is back afterwards
         self.assertFalse(os.path.exists(self.settings))
 
+    def app_tunnel_device_up(self):
+        """The official app brings up its tunnel; this process's connector never hears of it."""
+        open(os.path.join(self.sys_net, "proton0"), "w").close()
+
+    def test_connect_at_login_sees_a_tunnel_another_client_started(self):
+        from unittest import mock
+        logical = SimpleNamespace(name="CH#1")
+        target = {"targetType": "fastest", "features": []}
+        connected = []
+
+        class Refresher:
+            async def update_certificate_if_necessary(inner):
+                return None
+
+            async def get_up_to_date_client_config(inner):
+                return object()
+
+        async def load_settings():
+            return SimpleNamespace(protocol="wireguard")
+
+        async def connect(server, protocol=None):
+            connected.append(server)
+        self.client.api.refresher = Refresher()
+        self.client.api.load_settings = load_settings
+        self.connector.get_vpn_server = lambda logical, config: "server"
+        self.connector.connect = connect
+
+        async def network_up(name):
+            return None
+        self.client._wait_for_network = network_up
+        with mock.patch.object(ProtonClient, "_resolve", return_value=(logical, target)):
+            self.app_tunnel_device_up()  # up after this backend started
+            with self.assertRaises(ProtocolError) as caught:
+                asyncio.run(self.client._connect(target, wait_for_network=True))
+            self.assertEqual(caught.exception.code, "already_connected")
+            os.unlink(os.path.join(self.sys_net, "proton0"))
+
+            async def app_connects_while_the_certificate_is_fetched():
+                self.app_tunnel_device_up()
+                return object()
+            self.client.api.refresher.get_up_to_date_client_config = app_connects_while_the_certificate_is_fetched
+            with self.assertRaises(ProtocolError) as caught:
+                asyncio.run(self.client._connect(target, wait_for_network=True))
+            self.assertEqual(caught.exception.code, "already_connected")
+        self.assertEqual(connected, [])  # the official tunnel was never taken over
+
     def test_the_library_still_has_the_hook_used(self):
         try:
             from proton.vpn.core.api import ProtonVPNAPI
@@ -149,6 +201,16 @@ class SignOutTests(unittest.TestCase):
         self.assertIn("self.get_vpn_connector()", source)
         from proton.vpn.connection.vpnconnection import VPNConnection
         self.assertIn("self._unique_id", inspect.getsource(VPNConnection.__init__))
+        # Every protocol's tunnel runs on the device connect at login checks.
+        from proton.vpn.backend.networkmanager.protocol.openvpn.openvpn import OpenVPN
+        from proton.vpn.backend.networkmanager.protocol.wireguard.wireguard import Wireguard
+        for protocol in (OpenVPN, Wireguard):
+            self.assertEqual(protocol.VIRTUAL_DEVICE_NAME, proton_client.TUNNEL_DEVICE)
+        try:
+            from proton.vpn.backend.networkmanager.protocol.protun.protun import Protun
+        except ImportError:
+            return
+        self.assertEqual(Protun.VIRTUAL_DEVICE_NAME, proton_client.TUNNEL_DEVICE)
         self.assertIn("self._settings = None", inspect.getsource(SettingsPersistence.delete))
 
 

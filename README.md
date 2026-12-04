@@ -112,7 +112,7 @@ omarchy-shell pl0xuee.proton-for-omarchy refresh
 
 Set these from the panel's Settings tab, or in the bar widget settings:
 
-- `connectOnStartup`: `off`, `fastest` or `last`. Connects once per login session when you sign in to your desktop, retrying for about a minute while the network comes up. Shell reloads never reconnect, and a tunnel that is already up (the Proton app's, say) is never replaced.
+- `connectOnStartup`: `off`, `fastest` or `last`. Connects once per login session when you sign in to your desktop, retrying for about a minute while the network comes up. Shell reloads never reconnect, and a tunnel that is already up is never replaced, whichever Proton client started it (the plugin checks Proton's tunnel device, `proton0`, right before connecting).
 - `showCountryCode`: show the country code next to the icon while connected
 - `connectedIconTint`: `accent`, `foreground` or `semantic` (the theme's green)
 - `showNotifications`: desktop notifications on connect, disconnect and errors (sent by the backend over D-Bus, so their text never appears in process arguments; transient while connection history is off, so the shell does not keep them in its notification history)

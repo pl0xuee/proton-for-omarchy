@@ -1585,13 +1585,15 @@ class SignOutTests(unittest.TestCase):
         from unittest import mock
         path = os.path.join(self.record_dir, "connection_persistence.json")
         leftovers = lambda: [n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal"))]
+        queued = self.writes_land_after_the_check(path)
         for case in ("written again since", "nothing since"):
             with self.subTest(case=case):
                 self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
                 written = {}
 
                 def not_mine(data, mtime):
-                    written["n"] = self.foreign_record("bbbbbbbb-0000-0000-0000-000000000002", later=5)
+                    queued.append(lambda: written.update(
+                        n=self.foreign_record("bbbbbbbb-0000-0000-0000-000000000002", later=5)))
                     return False
                 with mock.patch.object(proton_client, "_put_newer_back", side_effect=KeyboardInterrupt):
                     self.stopped_midway(path, lambda p, check: proton_client._swap_in_record(p, b"mine", not_mine))
@@ -1631,6 +1633,23 @@ class SignOutTests(unittest.TestCase):
         with open(path, "rb") as fh:
             self.assertEqual(fh.read(), b"mine")
         self.assertEqual([n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal"))], [])
+
+    def writes_land_after_the_check(self, path):
+        """Writes a step's check queues land just after the plugin's look at the
+        path, before it swaps the displaced record back (while the plugin's
+        record is still in place)."""
+        from unittest import mock
+        real, queued = proton_client._same_file, []
+
+        def same(p, identity, reader=None):
+            found = real(p, identity, reader)
+            if p == path and reader is not None and found is True and queued:
+                queued.pop(0)()
+            return found
+        patcher = mock.patch.object(proton_client, "_same_file", same)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return queued
 
     def acl(self, *entries):
         import struct
@@ -1762,6 +1781,7 @@ class SignOutTests(unittest.TestCase):
         path = os.path.join(self.record_dir, "connection_persistence.json")
         leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
         real_exchange = proton_client._exchange
+        queued = self.writes_land_after_the_check(path)
 
         def fresh():
             if os.path.lexists(path):
@@ -1810,9 +1830,18 @@ class SignOutTests(unittest.TestCase):
         for write, xattr in ((theirs_in_place, False), (theirs_whole, True)):
             with self.subTest(write=write.__name__):
                 def not_mine(data, mtime):
+                    queued.append(write)
+                    return False
+
+                def during_the_check(data, mtime):
                     write()
                     return False
-                # Live.
+                # Live, written during the check: never moved at all.
+                fresh()
+                with mock.patch.object(proton_client, "_exchange", failing_at(2)):
+                    self.assertFalse(proton_client._swap_in_record(path, b"mine", during_the_check))
+                kept_intact(xattr)
+                # Live, written just before the swap back.
                 fresh()
                 self.assertFalse(proton_client._swap_in_record(path, b"mine", not_mine))
                 kept_intact(xattr)
@@ -1824,14 +1853,24 @@ class SignOutTests(unittest.TestCase):
                 as_gone()
                 proton_client._recover_side_records(path)
                 kept_intact(xattr)
-                # Stopped before the check; written meanwhile; the next start puts it
-                # back, and if that fails, the one after.
+                # Stopped before the check; written meanwhile: the next start leaves
+                # it where it is, never moving it.
+                fresh()
+                self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
+                write()
+                with mock.patch.object(proton_client, "_exchange", side_effect=AssertionError("moved")):
+                    proton_client._recover_side_records(path)
+                kept_intact(xattr)
+                # Stopped after the swap back; the next start puts it back, and if
+                # that fails, the one after.
                 for fail in (False, True):
                     fresh()
-                    self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
-                    write()
+                    with mock.patch.object(proton_client, "_keep_newer", side_effect=KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            proton_client._swap_in_record(path, b"mine", not_mine)
+                    as_gone()
                     if fail:
-                        with mock.patch.object(proton_client, "_exchange", failing_at(2)):
+                        with mock.patch.object(proton_client, "_exchange", failing_at(1)):
                             proton_client._recover_side_records(path)
                         self.assertEqual(len(leftovers()), 2)
                     proton_client._recover_side_records(path)
@@ -1886,8 +1925,10 @@ class SignOutTests(unittest.TestCase):
             with open(os.path.join(self.record_dir, side), "rb") as fh:
                 self.assertEqual(fh.read(), b"n2")
 
+        queued = self.writes_land_after_the_check(path)
+
         def not_mine(data, mtime):
-            write("newer")
+            queued.append(lambda: write("newer"))
             return False
         # Live.
         fresh()
@@ -1900,13 +1941,16 @@ class SignOutTests(unittest.TestCase):
         os.unlink(path)  # and the record removed: still kept
         proton_client._recover_side_records(path)
         self.assertEqual(len(leftovers()), 2)
-        # At the next start, from the record swapped out before the check.
+        # At the next start, from the record swapped out before the check: what
+        # was written at the path meanwhile is never moved.
         fresh()
         self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
         write("newer")
-        with mock.patch.object(proton_client, "_exchange", racing(2)):
+        with mock.patch.object(proton_client, "_exchange", side_effect=AssertionError("moved")):
             proton_client._recover_side_records(path)
-        kept_aside()
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"newer")
+        self.assertEqual(leftovers(), [])
         # At the next start, from the staged record written into and swapped back.
         fresh()
         with mock.patch.object(proton_client, "_keep_newer", side_effect=KeyboardInterrupt):
@@ -1989,6 +2033,7 @@ class SignOutTests(unittest.TestCase):
         path = os.path.join(self.record_dir, "connection_persistence.json")
         leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
         real_keep = proton_client._keep_newer
+        queued = self.writes_land_after_the_check(path)
 
         def fresh(size=0):
             if os.path.lexists(path):
@@ -2029,7 +2074,7 @@ class SignOutTests(unittest.TestCase):
         for write in (in_place, whole):
             with self.subTest(write=write.__name__):
                 def not_mine(data, mtime):
-                    write()
+                    queued.append(write)
                     return False
                 # Stopped after swapping the displaced record back, before putting
                 # the newer one in: a whole file of another client's is not taken
@@ -2049,12 +2094,13 @@ class SignOutTests(unittest.TestCase):
                 as_gone()
                 stopping_recovery()
                 newer_kept()
-                # Stopped before its check; written meanwhile; the next start stops
-                # after swapping the displaced record back, then runs again.
+                # Stopped before its check; written meanwhile: the next start leaves
+                # it in place.
                 fresh()
                 self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
                 write()
-                stopping_recovery()
+                with mock.patch.object(proton_client, "_exchange", side_effect=AssertionError("moved")):
+                    proton_client._recover_side_records(path)
                 newer_kept()
                 # A displaced record too large to read as a record.
                 fresh(size=proton_client.RECORD_MAX_BYTES + 10)
@@ -2140,8 +2186,10 @@ class SignOutTests(unittest.TestCase):
             with open(path, "w") as fh:
                 fh.write("newer")
 
+        queued = self.writes_land_after_the_check(path)
+
         def not_mine(data, mtime):
-            in_place()
+            queued.append(in_place)
             return False
         no = lambda d, m: False
         yes = lambda d, m: True
@@ -2187,8 +2235,8 @@ class SignOutTests(unittest.TestCase):
             self.assertEqual(content(), b"newer")
             self.assertEqual(leftovers(), [])
             # A whole file put at the path after the swap back; the plugin stops
-            # after putting it back in place, and the next start stops just after
-            # putting the earlier write in: the start after puts the newest back.
+            # after putting it back in place: the next start tells it is newer
+            # still and leaves it, without moving anything.
             fresh()
 
             def whole():
@@ -2200,15 +2248,14 @@ class SignOutTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 proton_client._swap_in_record(path, b"mine", not_mine)
             as_gone()
-            arm(stop_after=1)
-            with self.assertRaises(KeyboardInterrupt):
-                proton_client._recover_side_records(path)
-            arm()
+            arm(stop_after=0)
             proton_client._recover_side_records(path)
+            self.assertEqual(state["calls"], 0)
             self.assertEqual(content(), b"newest")
             self.assertEqual(leftovers(), [])
-        # A record its owner made write-only: the plugin's never stays in its place,
-        # live or when stopped right after the swap.
+        # A record its owner made write-only: live, the plugin's never stays in
+        # its place; stopped right after the swap, what is at the path cannot be
+        # read to be told apart, so it is left there and the other kept aside.
         theirs = fresh()
         os.chmod(path, 0o200)
         try:
@@ -2226,12 +2273,453 @@ class SignOutTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 proton_client._swap_in_record(path, b"mine", yes)
         as_gone()
-        proton_client._recover_side_records(path)
-        os.chmod(path, 0o600)
-        self.assertEqual(content(), theirs)
-        # The plugin's own copy, write-only like the record, cannot be read to
-        # be told untouched: it is kept aside, never put back.
+        with mock.patch.object(proton_client, "_exchange", side_effect=AssertionError("moved")):
+            proton_client._recover_side_records(path)
         self.assertEqual(len(leftovers()), 2)
+        side = [n for n in leftovers() if n.endswith(".tmp")][0]
+        os.chmod(os.path.join(self.record_dir, side), 0o600)
+        with open(os.path.join(self.record_dir, side), "rb") as fh:
+            self.assertEqual(fh.read(), theirs)
+
+    def test_an_access_edit_of_the_plugins_record_counts_as_another_write(self):
+        # Another client changes only the access of the plugin's record (its mode,
+        # an attribute, an ACL), not a byte of it, live (before or after the
+        # plugin's look at it) or before the next start: the edited record stays
+        # in place exactly as edited, never swapped out as untouched, and the
+        # record it displaced, the last bytes a client wrote, stays aside: never
+        # deleted until the path is written again. Meanwhile the plugin writes
+        # nothing over it.
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+        undefined = 0xFFFFFFFF
+        named = self.acl((1, 6, undefined), (2, 6, 12345), (4, 6, undefined), (0x10, 6, undefined),
+                         (0x20, 0, undefined))
+
+        def by_mode():
+            os.chmod(path, 0o640)
+
+        def by_attribute():
+            os.setxattr(path, "user.edited", b"yes")
+
+        def by_acl():
+            os.setxattr(path, "system.posix_acl_access", named)
+        for name, edit in (("mode", by_mode), ("attribute", by_attribute), ("acl", by_acl)):
+            for when in ("live, before the look", "live, after the look", "at the next start"):
+                with self.subTest(edit=name, when=when):
+                    for left in leftovers():
+                        os.unlink(os.path.join(self.record_dir, left))
+                    if os.path.lexists(path):
+                        os.unlink(path)
+                    theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+                    os.chmod(path, 0o644)
+                    try:
+                        os.setxattr(path, "user.probe", b"1")
+                        os.removexattr(path, "user.probe")
+                    except OSError:
+                        self.skipTest("no extended attributes here")
+                    original = proton_client._access_metadata(path)
+                    if when.startswith("live"):
+                        queued = self.writes_land_after_the_check(path)
+
+                        def not_mine(data, mtime):
+                            if when.endswith("after the look"):
+                                queued.append(edit)
+                            else:
+                                edit()
+                            return False
+                        try:
+                            self.assertFalse(proton_client._swap_in_record(path, b"mine", not_mine))
+                        except OSError:
+                            self.skipTest("no ACLs here")
+                        finally:
+                            mock.patch.stopall()
+                    else:
+                        self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
+                        try:
+                            edit()
+                        except OSError:
+                            self.skipTest("no ACLs here")
+                        with mock.patch.object(proton_client, "_exchange", side_effect=AssertionError("moved")):
+                            proton_client._recover_side_records(path)
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), b"mine")
+                    edited = proton_client._access_metadata(path)
+                    self.assertNotEqual(edited, original)  # the edit, as it was made
+                    kept = [n for n in leftovers() if n.endswith(".tmp")]
+                    self.assertEqual(len(kept), 1)
+                    with open(os.path.join(self.record_dir, kept[0]), "rb") as fh:
+                        self.assertEqual(fh.read(), theirs)
+                    # Not deleted at the next start either; and the plugin's next
+                    # write leaves the record as it is.
+                    dead = self.dead_pid()
+                    for left in leftovers():
+                        parts = left.split(".")
+                        parts[-3] = str(dead)
+                        os.rename(os.path.join(self.record_dir, left),
+                                  os.path.join(self.record_dir, ".".join(parts)))
+                    proton_client._recover_side_records(path)
+                    self.assertEqual(len(leftovers()), 2)
+                    self.assertFalse(proton_client._swap_in_record(path, b"mine again", lambda d, m: True))
+                    self.assertFalse(proton_client._take_out_record(path, lambda d, m: True))
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), b"mine")
+                    self.assertEqual(proton_client._access_metadata(path), edited)
+                    # Once a client writes the record, the displaced one is done with.
+                    with open(path, "wb") as fh:
+                        fh.write(b"written")
+                    proton_client._recover_side_records(path)
+                    self.assertEqual(leftovers(), [])
+
+    def test_an_unreadable_newer_record_is_left_in_place_at_the_next_start(self):
+        # Written at the path after the plugin stopped, then made write-only by
+        # its owner: it cannot be told apart, so it stays the active record; the
+        # displaced one is kept aside, never put over it.
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+        for how in ("in place", "as a whole file"):
+            with self.subTest(how=how):
+                for name in leftovers():
+                    os.unlink(os.path.join(self.record_dir, name))
+                if os.path.lexists(path):
+                    os.chmod(path, 0o600)
+                    os.unlink(path)
+                theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+                self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
+                if how == "in place":
+                    with open(path, "wb") as fh:
+                        fh.write(b"newer")
+                else:
+                    new = os.path.join(self.record_dir, "elsewhere")
+                    with open(new, "wb") as fh:
+                        fh.write(b"newer")
+                    os.replace(new, path)
+                os.chmod(path, 0o200)
+                try:
+                    open(path, "rb").close()
+                    os.chmod(path, 0o600)
+                    self.skipTest("running with the power to read any file")
+                except PermissionError:
+                    pass
+                for _ in range(2):  # and again at the start after
+                    with mock.patch.object(proton_client, "_exchange", side_effect=AssertionError("moved")):
+                        proton_client._recover_side_records(path)
+                os.chmod(path, 0o600)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), b"newer")
+                kept = [n for n in leftovers() if n.endswith(".tmp")]
+                if how == "in place":
+                    # Its inode is the plugin's: what it holds cannot be told.
+                    self.assertEqual(len(kept), 1)
+                    with open(os.path.join(self.record_dir, kept[0]), "rb") as fh:
+                        self.assertEqual(fh.read(), theirs)
+                else:
+                    # Another inode: a newer write for sure; the displaced record,
+                    # read untouched, is superseded.
+                    self.assertEqual(leftovers(), [])
+
+    def test_what_cannot_be_confirmed_is_left_where_it_is(self):
+        # Each step that cannot confirm what a file is leaves it where it is: the
+        # active record stays active, a set-aside record stays aside.
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+
+        def fresh():
+            for name in leftovers():
+                os.unlink(os.path.join(self.record_dir, name))
+            if os.path.lexists(path):
+                os.unlink(path)
+            return self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+
+        def content():
+            with open(path, "rb") as fh:
+                return fh.read()
+        no = lambda d, m: False
+        real_same = proton_client._same_file
+
+        # The plugin's record in place cannot be read when it is looked at: it is
+        # left there, the other kept aside, and the next start puts that back.
+        theirs = fresh()
+        blind = [True]
+
+        def same(p, identity, reader=None):
+            if p == path and reader is not None and blind:
+                blind.pop()
+                return None
+            return real_same(p, identity, reader)
+        with mock.patch.object(proton_client, "_same_file", same), \
+                mock.patch.object(proton_client, "_exchange", wraps=proton_client._exchange) as exchange:
+            self.assertFalse(proton_client._swap_in_record(path, b"mine", no))
+        self.assertEqual(exchange.call_count, 1)
+        self.assertEqual(content(), b"mine")
+        self.assertEqual(len(leftovers()), 2)
+        dead = self.dead_pid()
+        for name in leftovers():
+            parts = name.split(".")
+            parts[-3] = str(dead)
+            os.rename(os.path.join(self.record_dir, name), os.path.join(self.record_dir, ".".join(parts)))
+        proton_client._recover_side_records(path)
+        self.assertEqual(content(), theirs)
+        self.assertEqual(leftovers(), [])
+
+        # The displaced record cannot be read back to be told untouched: removed
+        # at the path meanwhile, it stays removed and the older one goes; written
+        # there meanwhile, the newer one stays and the older one is kept aside.
+        real_inode = proton_client._identity_or_inode
+        only_inode = lambda p: {"ino": real_inode(p)["ino"]}
+        for case in ("removed", "written", "a link put there"):
+            with self.subTest(case=case):
+                fresh()
+
+                def not_mine(data, mtime):
+                    if case == "removed":
+                        os.unlink(path)
+                    elif case == "a link put there":
+                        os.unlink(path)
+                        os.symlink(os.path.join(self.record_dir, "elsewhere"), path)
+                    else:
+                        with open(path, "wb") as fh:
+                            fh.write(b"newer")
+                    return False
+                with mock.patch.object(proton_client, "_identity_or_inode",
+                                       real_inode if case == "a link put there" else only_inode):
+                    self.assertFalse(proton_client._swap_in_record(path, b"mine", not_mine))
+                if case == "removed":
+                    self.assertFalse(os.path.lexists(path))
+                    self.assertEqual(leftovers(), [])
+                elif case == "a link put there":
+                    self.assertTrue(os.path.islink(path))  # not a record: left, the other kept aside
+                    self.assertEqual(len(leftovers()), 2)
+                    os.unlink(path)
+                else:
+                    self.assertEqual(content(), b"newer")
+                    self.assertEqual(len(leftovers()), 2)
+
+        # At the next start, the same: written at the path after the plugin
+        # stopped, with the displaced record unreadable: the newer one stays, the
+        # displaced one is kept aside.
+        fresh()
+        self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
+        with open(path, "wb") as fh:
+            fh.write(b"newer")
+        side = os.path.join(self.record_dir, [n for n in leftovers() if n.endswith(".tmp")][0])
+        os.chmod(side, 0o200)
+        try:
+            open(side, "rb").close()
+            readable = True
+        except PermissionError:
+            readable = False
+        if not readable:
+            with mock.patch.object(proton_client, "_exchange", side_effect=AssertionError("moved")):
+                proton_client._recover_side_records(path)
+            self.assertEqual(content(), b"newer")
+            self.assertEqual(len(leftovers()), 2)
+            os.chmod(side, 0o600)
+
+        # The staged record does not read back as the bytes written: nothing moves.
+        theirs = fresh()
+        real_fd = proton_client._fd_identity
+        with mock.patch.object(proton_client, "_fd_identity",
+                               lambda fd: dict(real_fd(fd), sha256="0" * 64)), \
+                mock.patch.object(proton_client, "_exchange", side_effect=AssertionError("moved")):
+            self.assertFalse(proton_client._swap_in_record(path, b"mine", lambda d, m: True))
+        self.assertEqual(content(), theirs)
+        self.assertEqual(leftovers(), [])
+
+    def test_an_identity_read_while_its_access_changes_is_no_identity(self):
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+        real = proton_client._xattrs
+
+        def xattrs(fd):
+            os.fchmod(fd, 0o640)  # changed by its owner during the read
+            return real(fd)
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fchmod(fd, 0o600)
+            self.assertIsNotNone(proton_client._fd_identity(fd))
+            with mock.patch.object(proton_client, "_xattrs", xattrs):
+                self.assertIsNone(proton_client._fd_identity(fd))
+        finally:
+            os.close(fd)
+        # And a path that cannot be looked at is not taken for one that is gone.
+        with mock.patch.object(proton_client.os, "lstat", side_effect=PermissionError(13, "EACCES")):
+            self.assertFalse(proton_client._gone(path))
+        self.assertFalse(proton_client._gone(path))
+        self.assertTrue(proton_client._gone(path + ".nothing"))
+
+    def test_the_plugin_never_writes_over_a_record_it_set_aside(self):
+        # A record step that kept a record aside without the process stopping
+        # (a journal it could not write): the plugin's next write or removal
+        # first puts that one back, so its own pending write is never taken for
+        # another client's at the next start, and the other record is never lost.
+        import fcntl
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+        no = lambda d, m: False
+        yes = lambda d, m: True
+        real_journal = proton_client._write_journal
+        for later in ("write", "removal"):
+            with self.subTest(later=later):
+                for left in leftovers():
+                    os.unlink(os.path.join(self.record_dir, left))
+                if os.path.lexists(path):
+                    os.unlink(path)
+                theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+
+                def journal(j, entry):
+                    if "displaced" in entry:
+                        raise OSError(errno.ENOSPC, "no space")
+                    real_journal(j, entry)
+                with mock.patch.object(proton_client, "_write_journal", journal):
+                    with self.assertRaises(OSError):
+                        proton_client._swap_in_record(path, b"mine", no)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), b"mine")  # still in place, the other aside
+                self.assertEqual(len(leftovers()), 2)
+                if later == "write":
+                    self.assertFalse(proton_client._swap_in_record(path, b"mine again", lambda d, m: d == b"mine"))
+                    # Put back first: the plugin's record was never its to replace.
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), theirs)
+                else:
+                    self.assertFalse(proton_client._take_out_record(path, lambda d, m: d == b"mine"))
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), theirs)
+                self.assertEqual(leftovers(), [])
+                proton_client._recover_side_records(path)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), theirs)
+
+        # Left by a plugin process still running (one it cannot put back): the
+        # record is left as it is until that one is.
+        for left in leftovers():
+            os.unlink(os.path.join(self.record_dir, left))
+        theirs = self.foreign_record("bbbbbbbb-0000-0000-0000-000000000002")
+        self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
+        parent = os.getppid()
+        for left in leftovers():
+            parts = left.split(".")
+            parts[-3] = str(parent)
+            os.rename(os.path.join(self.record_dir, left), os.path.join(self.record_dir, ".".join(parts)))
+        self.assertFalse(proton_client._swap_in_record(path, b"other", yes))
+        self.assertFalse(proton_client._take_out_record(path, yes))
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"mine")
+        self.assertEqual(len(leftovers()), 2)
+        dead = self.dead_pid()
+        for left in leftovers():
+            parts = left.split(".")
+            parts[-3] = str(dead)
+            os.rename(os.path.join(self.record_dir, left), os.path.join(self.record_dir, ".".join(parts)))
+
+        # While another plugin process holds the lock, a step waits, then leaves
+        # the record as it is; it never writes past a recovery that was skipped.
+        lock = os.open(os.path.join(self.tmp.name, proton_client.RECOVERY_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proton_client._recover_side_records(path)  # skipped: another process is at it
+            with mock.patch.object(proton_client, "LOCK_WAIT", 0.1):
+                self.assertFalse(proton_client._swap_in_record(path, b"other", yes))
+                self.assertFalse(proton_client._take_out_record(path, yes))
+            self.assertEqual(len(leftovers()), 2)
+        finally:
+            os.close(lock)
+        # Once it is free, the next step puts the set-aside record back first.
+        self.assertFalse(proton_client._swap_in_record(path, b"other", no))
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), theirs)
+        self.assertEqual(leftovers(), [])
+
+    def test_a_newer_record_is_put_back_only_over_a_record_told_apart(self):
+        # Written into the plugin's record while in place; the displaced record,
+        # swapped back, cannot be read when it is to be swapped out again: nothing
+        # moves, the newer record stays aside, and the next start puts it back.
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+        theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+        displaced_ino = os.stat(path).st_ino
+        queued = self.writes_land_after_the_check(path)
+
+        def write():
+            with open(path, "wb") as fh:
+                fh.write(b"newer")
+
+        def not_mine(data, mtime):
+            queued.append(write)
+            return False
+        patched = proton_client._same_file
+
+        def same(p, identity, reader=None):
+            if p == path and isinstance(identity, dict) and identity.get("ino") == displaced_ino:
+                return None
+            return patched(p, identity, reader)
+        with mock.patch.object(proton_client, "_same_file", same), \
+                mock.patch.object(proton_client, "_exchange", wraps=proton_client._exchange) as exchange:
+            self.assertFalse(proton_client._swap_in_record(path, b"mine", not_mine))
+        self.assertEqual(exchange.call_count, 2)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), theirs)
+        self.assertEqual(len(leftovers()), 2)
+        mock.patch.stopall()
+        dead = self.dead_pid()
+        for left in leftovers():
+            parts = left.split(".")
+            parts[-3] = str(dead)
+            os.rename(os.path.join(self.record_dir, left), os.path.join(self.record_dir, ".".join(parts)))
+        proton_client._recover_side_records(path)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"newer")
+        self.assertEqual(leftovers(), [])
+
+        # The displaced record, swapped back, has only its access changed before
+        # the newer one goes back: both are a client's latest (its bytes, the
+        # other's access); the path stays as it is, the newer record aside.
+        os.unlink(path)
+        theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+        os.chmod(path, 0o644)
+        real_exchange, calls = proton_client._exchange, []
+        queued = self.writes_land_after_the_check(path)
+
+        def not_mine(data, mtime):
+            queued.append(write)
+            return False
+
+        def exchange(a, b):
+            real_exchange(a, b)
+            calls.append(a)
+            if len(calls) == 2:
+                os.chmod(path, 0o640)
+        with mock.patch.object(proton_client, "_exchange", exchange):
+            self.assertFalse(proton_client._swap_in_record(path, b"mine", not_mine))
+        self.assertEqual(len(calls), 2)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), theirs)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+        kept = [n for n in leftovers() if n.endswith(".tmp")]
+        self.assertEqual(len(kept), 1)
+        with open(os.path.join(self.record_dir, kept[0]), "rb") as fh:
+            self.assertEqual(fh.read(), b"newer")
+
+    def test_a_journal_with_large_attributes_is_read_whole(self):
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+        try:
+            os.setxattr(path, "user.large", os.urandom(3000))
+        except OSError:
+            self.skipTest("no large extended attributes here")
+        self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
+        journal = [n for n in os.listdir(self.record_dir) if n.endswith(".journal")][0]
+        self.assertGreater(os.path.getsize(os.path.join(self.record_dir, journal)), 4096)
+        proton_client._recover_side_records(path)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), theirs)
+        self.assertEqual([n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal"))], [])
 
     def test_recovery_runs_in_one_plugin_process_at_a_time_and_never_hangs(self):
         import fcntl

@@ -95,7 +95,13 @@ Item {
     svc.setSetting(key, value, opts, function(ok, data, error) {
       root._markBusy(key, -1)
       if (ok) {
-        if (data && data.requiresReconnect) root.setNote(key, root.t("settings.reconnectToApply", "Reconnect to apply"), 0)
+        if (data && data.heldForOtherClient) {
+          // Saved, but another Proton client is active: its kill switch and split
+          // tunneling are left alone, and the setting applies from the next connection.
+          root.setNote(key, root.t("settings.nextConnection", "Applies on next connection"), 8000)
+          root.svc.notify(root.t("notify.heldForOtherClient", "Setting saved for your next connection"),
+                          root.t("notify.heldForOtherClientBody", "Another Proton VPN client is active, so its Kill Switch and Split Tunneling were left as they are"), false)
+        } else if (data && data.requiresReconnect) root.setNote(key, root.t("settings.reconnectToApply", "Reconnect to apply"), 0)
         else if (data && data.appliedLive) root.setNote(key, root.t("settings.live", "Live"), 2500)
         else root.setNote(key, root.t("settings.saved", "Saved"), 2500)
         if (done) done(true)

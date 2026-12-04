@@ -142,19 +142,18 @@ def _tunnel_device_up() -> bool:
 # appears, so while another Proton client runs, the shared kill switch may be its.
 OTHER_CLIENT_NAMES = frozenset({"protonvpn-app", "protonvpn"})  # the official app, the CLI
 OTHER_CLIENT_MODULES = {"proton.vpn.app": "protonvpn-app", "proton.vpn.cli": "protonvpn"}
-# CLI commands that only read (a status bar polling `protonvpn status`, say): they
-# never touch the connection or the kill switch, so they are no other client.
-READ_ONLY_CLI_COMMANDS = frozenset({"status", "info", "servers", "countries", "cities", "signin"})
 PROC = "/proc"
 
 
 def _client_may_connect(name: str, rest: list[str]) -> bool:
+    """Whether the process can change what Proton clients share. Every CLI command
+    can, `protonvpn status` included: starting Proton's connector resets the kill
+    switch and split tunneling when no connection is recorded. Only its help can't."""
     if name != "protonvpn":
         return True  # the app: running is enough, it may connect at any moment
     if "--help" in rest or "-h" in rest:
         return False
-    command = next((a for a in rest if not a.startswith("-")), None)
-    return command is not None and command not in READ_ONLY_CLI_COMMANDS
+    return any(not a.startswith("-") for a in rest)  # no command: it prints its help
 
 
 def _is_other_client(args: list[str]) -> bool:
@@ -183,8 +182,8 @@ def _is_other_client(args: list[str]) -> bool:
 
 
 def _other_client_running() -> bool:
-    """Whether another Proton VPN client (the official app, or a CLI command that
-    can connect or disconnect) is running. Each process's program, module or CLI
+    """Whether another Proton VPN client (the official app, or a CLI command other
+    than its help) is running. Each process's program, module or CLI
     command is compared in memory; nothing is logged or kept."""
     me = str(os.getpid())
     try:
@@ -234,6 +233,206 @@ def _refused_activation(message: str):
     future.set_running_or_notify_cancel()
     future.set_exception(error)
     return future
+
+
+class _StepGuard:
+    """Stands in for the login guard for one of Proton's automatic steps: each
+    call that would change what Proton clients share asks first, and once
+    another client is seen, the calls that follow leave it as it is."""
+
+    def __init__(self, other_client: Callable[[], bool]) -> None:
+        self._other_client = other_client
+        self.tripped = False
+        self.kill_switch_on = False
+
+    async def stand_down(self) -> bool:
+        if not self.tripped and self._other_client():
+            self.tripped = True
+        return self.tripped
+
+
+_MISSING = object()
+# Wrappers on one object's attribute, as layers: two steps can overlap (a setting
+# saved while a certificate refresh runs) and finish in either order.
+_SHADOWS: dict[tuple[int, str], list] = {}
+
+
+def _shadow(obj, name: str, value, undo: list) -> None:
+    """Sets an attribute on this one object (a context, a connection, the
+    connector). Its undo takes off this layer only: the attribute becomes the
+    newest layer still on, or what was there before the first one."""
+    key = (id(obj), name)
+    entry = _SHADOWS.get(key)
+    if entry is None:  # [the object (keeps its id taken), what was there, layers]
+        entry = _SHADOWS[key] = [obj, obj.__dict__.get(name, _MISSING), []]
+    entry[2].append(value)
+    setattr(obj, name, value)
+
+    def restore():
+        layers = entry[2]
+        for i in range(len(layers) - 1, -1, -1):
+            if layers[i] is value:
+                del layers[i]
+                break
+        else:
+            return
+        top = layers[-1] if layers else entry[1]
+        if top is _MISSING:
+            obj.__dict__.pop(name, None)
+        else:
+            setattr(obj, name, top)
+        if not layers:
+            _SHADOWS.pop(key, None)
+    undo.append(restore)
+
+
+class _SharedProtections:
+    """Keeps the plugin's connector from changing what another Proton client set
+    up: the shared kill switch and IPv6 leak protection, split tunneling and the
+    connection record, which Proton's connector changes on its own as it starts,
+    follows a connection and applies settings.
+
+    - As it starts, with no connection on record (another client still
+      connecting, say), the first state's tasks turn the kill switch off and clear
+      split tunneling: left as they are while a Proton tunnel is up or another
+      client runs.
+    - A connection found on record at the start that the plugin did not start is
+      another client's: the connector follows it, and when that client
+      disconnects or switches servers, the tear-down is left to it while it runs.
+    - A setting saved, or a certificate refreshed, while the plugin has no
+      connection of its own up (or follows another client's): Proton applies it
+      to the kill switch, split tunneling and the current connection, which are
+      then left as they are while another client is active.
+
+    The plugin's own connections, and every step while no other client is
+    active, reach Proton's kill switch directly, as before."""
+
+    def __init__(self) -> None:
+        self.foreign = None  # the other client's connection, found on record at the start
+        self.held = False  # a setting or certificate step was left undone for another client
+        self._started = False
+        self._start_undo: list[Callable[[], None]] | None = None
+
+    def _other_client_check(self, state, applying: bool = False) -> Callable[[], bool] | None:
+        """What tells that another client is involved in a step for this state,
+        or None for a step on the plugin's own connection (its own tear-down
+        included), which is left to Proton."""
+        context = getattr(state, "context", None)
+        connection = getattr(context, "connection", None)
+        if connection is None or (applying and int(getattr(state, "type", -1)) == 0):
+            return _another_client_active  # no connection of the plugin's own is up
+        if connection is self.foreign:
+            return _other_client_running  # proton0 is that client's own tunnel
+        return None
+
+    def _guard(self, context, connection, connector, check, undo: list) -> _StepGuard:
+        guard = _StepGuard(check)
+        for attr, factory in (("kill_switch", _GuardedKillSwitch), ("split_tunneling", _GuardedSplitTunneling)):
+            inner = getattr(context, attr, None)
+            if inner is not None:
+                _shadow(context, attr, factory(inner, guard), undo)
+        inner = getattr(connector, "_split_tunneling", None) if connector is not None else None
+        if inner is not None:  # apply_settings uses the connector's own
+            _shadow(connector, "_split_tunneling", _GuardedSplitTunneling(inner, guard), undo)
+        if connection is not None:
+            for name in ("add_persistence", "remove_persistence", "update_settings", "update_credentials"):
+                original = getattr(connection, name, None)
+                if callable(original):
+                    _shadow(connection, name, _unless_tripped(guard, original), undo)
+        return guard
+
+    def install(self, connector) -> None:
+        protections = self
+        update = connector._update_state
+
+        async def update_state(state, *args, **kwargs):
+            context = getattr(state, "context", None)
+            connection = getattr(context, "connection", None)
+            starting = not protections._started
+            if starting:
+                protections._started = True
+                if connection is not None and _connection_id(connection) != _read_owned_id():
+                    protections.foreign = connection
+            check = protections._other_client_check(state)
+            if check is None or context is None:
+                return await update(state, *args, **kwargs)
+            undo: list[Callable[[], None]] = []
+            protections._guard(context, connection, None, check, undo)
+            if starting and protections._start_undo is not None:
+                protections._start_undo.extend(undo)  # kept until the start is over
+                return await update(state, *args, **kwargs)
+            try:
+                return await update(state, *args, **kwargs)
+            finally:
+                _undo_all(undo)
+
+        def guarded(method_name: str):
+            original = getattr(connector, method_name)
+
+            async def call(*args, **kwargs):
+                state = connector.current_state
+                check = protections._other_client_check(state, applying=True) if state is not None else None
+                if check is None:
+                    return await original(*args, **kwargs)
+                undo: list[Callable[[], None]] = []
+                guard = protections._guard(state.context, state.context.connection, connector, check, undo)
+                try:
+                    return await original(*args, **kwargs)
+                finally:
+                    _undo_all(undo)
+                    if guard.tripped:
+                        protections.held = True
+            return call
+
+        connector._update_state = update_state
+        for name in ("apply_settings", "update_credentials"):
+            if callable(getattr(connector, name, None)):
+                setattr(connector, name, guarded(name))
+
+    def take_held(self) -> bool:
+        held, self.held = self.held, False
+        return held
+
+    def end_start(self) -> None:
+        undo, self._start_undo = self._start_undo or [], None
+        _undo_all(undo)
+
+
+def _undo_all(undo: list) -> None:
+    for step in reversed(undo):
+        step()
+
+
+def _unless_tripped(guard: _StepGuard, original):
+    async def call(*args, **kwargs):
+        if await guard.stand_down():
+            return None
+        return await original(*args, **kwargs)
+    return call
+
+
+async def _start_connector(api, connector_cls, protections: _SharedProtections):
+    """api.get_vpn_connector(), with the shared protections guarded from its
+    first state on. Proton's connector runs that state's tasks as it starts and
+    then applies the kill switch setting, all within initialize_state: the first
+    state's wrappers stay until it returns."""
+    original = connector_cls.__dict__.get("initialize_state") if connector_cls is not None else None
+    if not callable(original):
+        return await api.get_vpn_connector()  # another library version: Proton's own behaviour
+
+    async def initialize_state(connector, *args, **kwargs):
+        protections._start_undo = []
+        protections.install(connector)
+        try:
+            return await original(connector, *args, **kwargs)
+        finally:
+            protections.end_start()
+
+    connector_cls.initialize_state = initialize_state
+    try:
+        return await api.get_vpn_connector()
+    finally:
+        connector_cls.initialize_state = original
 
 
 class _LoginTunnelGuard:
@@ -470,6 +669,11 @@ class _GuardedSplitTunneling:
             return None
         return await self._inner.clear_config(*args, **kwargs)
 
+    async def set_config(self, *args, **kwargs):
+        if await self._guard.stand_down():
+            return None
+        return await self._inner.set_config(*args, **kwargs)
+
 
 OWNED_MARKER = "proton-for-omarchy-owned.json"
 
@@ -703,6 +907,7 @@ class ProtonClient:
         try:
             from proton.vpn.connection import events, states  # noqa: PLC0415
             from proton.vpn.core.api import ProtonVPNAPI  # noqa: PLC0415
+            from proton.vpn.core.vpnconnector import VPNConnector  # noqa: PLC0415
             from proton.vpn.core.session_holder import ClientTypeMetadata  # noqa: PLC0415
             from proton.vpn.core.settings import (  # noqa: PLC0415
                 CustomDNSEntry, NetShield, SplitTunnelingConfig, SplitTunnelingMode)
@@ -717,14 +922,15 @@ class ProtonClient:
             "events": events, "states": states, "CustomDNSEntry": CustomDNSEntry, "CustomDNS": CustomDNS,
             "NetShield": NetShield, "SplitTunnelingConfig": SplitTunnelingConfig,
             "SplitTunnelingMode": SplitTunnelingMode, "session_exc": session_exc,
-            "vpn_session_exc": vpn_session_exc,
+            "vpn_session_exc": vpn_session_exc, "VPNConnector": VPNConnector,
         }
         # Before Proton's keyring backend is created: its session must never be
         # stored in a form that breaks a keyring without a password (keyring_guard).
         keyring_guard.install()
         try:
             self.api = ProtonVPNAPI(ClientTypeMetadata(type="cli"))
-            self.connector = await self.api.get_vpn_connector()
+            self.protections = _SharedProtections()
+            self.connector = await _start_connector(self.api, self.mods.get("VPNConnector"), self.protections)
             self.connector.register(self)
         except Exception as exc:  # noqa: BLE001 - keyring/D-Bus failures surface in the snapshot
             self.import_error = _error_text(exc)
@@ -1749,10 +1955,17 @@ class ProtonClient:
             await self.disconnect()
             active = connected = False
 
+        protections = getattr(self, "protections", None)
+        if protections is not None:
+            protections.take_held()  # only what this save leaves undone
         try:
             await self.api.save_settings(settings)
         except Exception as exc:  # noqa: BLE001
             raise ProtocolError("save_failed", _error_text(exc)) from exc
+        # Saved, but with another client active, not applied to the kill switch or
+        # split tunneling it may be using: the panel says so, and it applies from
+        # the plugin's next connection.
+        held = protections.take_held() if protections is not None else False
         requires_reconnect = active and bool(reconnect_keys)
         if requires_reconnect:
             self.requires_reconnect.update(reconnect_keys)
@@ -1760,8 +1973,9 @@ class ProtonClient:
             self.emit("state", self.last_state)
         self._settings_cache = self._settings_dict(settings)
         self.emit("settings", self._settings_cache)
-        return {"appliedLive": connected and not requires_reconnect and tier >= 1,
-                "requiresReconnect": requires_reconnect, "disconnected": needs_disconnect}
+        return {"appliedLive": connected and not requires_reconnect and tier >= 1 and not held,
+                "requiresReconnect": requires_reconnect, "disconnected": needs_disconnect,
+                "heldForOtherClient": held}
 
     @staticmethod
     def _bool(value: Any) -> bool:

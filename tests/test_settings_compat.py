@@ -118,6 +118,23 @@ class SettingsCompatTests(unittest.TestCase):
         again = _from_dict(self.client.api.saved.to_dict())
         self.assertEqual(self.client._settings_dict(again)["customDns"], dns)
 
+    def test_a_setting_left_undone_for_another_client_is_reported(self):
+        import proton_client
+        protections = self.client.protections = proton_client._SharedProtections()
+        protections.held = True  # left from an earlier certificate refresh: not this save's
+        reply = self.run_async(self.client.set_setting("killswitch", 0, False, False))
+        self.assertFalse(reply["heldForOtherClient"])
+        save = self.client.api.save_settings
+
+        async def save_while_another_client_is_active(settings):
+            await save(settings)
+            protections.held = True  # the guard left the kill switch as it was
+        self.client.api.save_settings = save_while_another_client_is_active
+        reply = self.run_async(self.client.set_setting("killswitch", 2, False, False))
+        self.assertTrue(reply["heldForOtherClient"])
+        self.assertFalse(reply["appliedLive"])
+        self.assertFalse(protections.held)
+
     def test_recommended_keeps_rules_but_switches_them_off(self):
         self.run_async(self.client.set_setting("recommended", None, False, False))
         d = self.client._settings_dict(self.client.api.saved)

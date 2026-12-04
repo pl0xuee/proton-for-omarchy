@@ -140,10 +140,17 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(self.store.history_clear_pending)  # not silently dropped
             self.client._start_session({"name": "CH#2", "country": "CH"}, None)
             self.client._finish_session()  # not recorded while the deletion is outstanding
+        import time as _time
+        self.client.connected_since_ms = _time.time_ns() // 1_000_000 - 1000  # up for a second
         self.client._start_session({"name": "CH#3", "country": "CH"}, None)
-        self.client._finish_session()  # retries the deletion first, then records
+        self.client._finish_session()  # retries the deletion first: CH#3 began before it
         self.assertFalse(self.store.history_clear_pending)
-        self.assertEqual([h["server"] for h in ProfileStore(self.store.path).history], ["CH#3"])
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+        _time.sleep(0.002)
+        self.client.connected_since_ms = 0  # begins now
+        self.client._start_session({"name": "CH#4", "country": "CH"}, None)
+        self.client._finish_session()  # begun after the deletion finished: recorded
+        self.assertEqual([h["server"] for h in ProfileStore(self.store.path).history], ["CH#4"])
 
     def _feed(self, client, kind, initial=False):
         from types import SimpleNamespace as NS
@@ -384,6 +391,43 @@ class SessionTests(unittest.TestCase):
         os.environ.pop("XDG_RUNTIME_DIR")
         self.assertTrue(proton_client._write_session_marker("CH#1", 1, False))
         self.assertTrue(proton_client._write_session_marker("", 0))
+
+    def test_history_off_noted_while_another_backend_finishes_a_deletion_is_kept(self):
+        import time as _time
+        from unittest import mock
+        off = _time.time_ns() + 10**9  # turned off after the "on" in setUp
+        clearing = ProfileStore(self.store.path)
+        clearing.mark_history_clear_pending()  # a plain "Clear history", no "off"
+        real_save = ProfileStore.save
+        def save_then_other_backend_turns_history_off(store, *a, **k):
+            real_save(store, *a, **k)
+            if store is clearing:  # meanwhile, this backend turns history off ...
+                self.store.mark_history_clear_pending(off_ns=off)
+        with mock.patch.object(ProfileStore, "save", save_then_other_backend_turns_history_off):
+            clearing.clear_history()
+        with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
+            with self.assertRaises(ProtocolError):
+                self.store.clear_history(off_ns=off)  # ... and its own deletion fails
+        restarted = ProfileStore(self.store.path)  # after a restart, the "off" is still noted
+        self.assertTrue(restarted.history_clear_pending)
+        restarted.clear_history()
+        self.assertIs(ProfileStore(self.store.path).history_allowed, False)
+
+    def test_a_marker_is_never_visible_before_its_off_is_written(self):
+        from unittest import mock
+        reader = ProfileStore(self.store.path)
+        seen = []
+        real_open = os.open
+        def watching_open(path, flags, *a, **k):
+            fd = real_open(path, flags, *a, **k)
+            if flags & os.O_WRONLY and str(path).startswith(self.store.pending_path):
+                seen.append((os.path.lexists(self.store.pending_path), reader._read_pending_off()))
+            return fd
+        with mock.patch("os.open", watching_open):
+            self.store.mark_history_clear_pending(off_ns=10**18)
+        self.assertTrue(seen)
+        self.assertNotIn((True, 0), seen)  # a marker there, but without its "off" yet
+        self.assertEqual(reader._read_pending_off(), 10**18)
 
     def test_delayed_history_on_loses_to_a_later_off_in_another_backend(self):
         from unittest import mock

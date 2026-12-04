@@ -10,12 +10,14 @@ other's changes.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
 import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import tempfile
 import time
@@ -179,6 +181,7 @@ class ProfileStore:
         # or write failure): shown in the panel and retried until it does. Kept on
         # disk as a marker file next to the state, so a restart never forgets it.
         self.history_clear_pending = False
+        self._seen_markers: dict[str, tuple] = {}  # the marker files last read, by identity
         self.pending_path = path + ".history-clear-pending"
         # Second copy of that marker, for when the config folder cannot be written
         # (read-only, full): the per-user runtime folder lasts the login session.
@@ -250,6 +253,7 @@ class ProfileStore:
             self.pending_off_ns = max(self.pending_off_ns, self._read_pending_off())
         else:
             self.pending_off_ns = 0  # no marker: nothing pending carries an "off" any more
+            self._seen_markers = {}
         self.unreadable = False
         self.on_disk = False
         seen = None
@@ -596,32 +600,107 @@ class ProfileStore:
             self.history_clear_pending = True
             self.pending_off_ns = max(self.pending_off_ns, self._read_pending_off())
 
-    def _read_pending_off(self) -> int:
-        """The latest "history off" time noted in the pending markers (0: none)."""
-        latest = 0
-        for path in (self.pending_path, self.pending_fallback):
-            if not path:
-                continue
+    @staticmethod
+    def _read_marker(path: str) -> tuple[tuple | None, int]:
+        """(identity, "history off" time or 0) of the marker at `path`; identity is
+        None when there is none. Never blocks: only a regular file is read."""
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None, 0
+        except OSError:
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as fh:
-                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                        continue  # a FIFO or device there must not hang the backend
-                    words = fh.read(64).split()
+                return _identity(os.lstat(path)), 0  # there, but not a file to read
             except OSError:
-                continue
-            if len(words) == 2 and words[0] == b"off" and words[1].isdigit() and len(words[1]) < 20:
-                latest = max(latest, int(words[1]))
+                return None, 0
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                info = os.fstat(fh.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return _identity(info), 0  # a FIFO or device must not hang the backend
+                words = fh.read(64).split()
+        except OSError:
+            return None, 0
+        if len(words) == 2 and words[0] == b"off" and words[1].isdigit() and len(words[1]) < 20:
+            return _identity(info), int(words[1])
+        return _identity(info), 0
+
+    def _read_pending_off(self) -> int:
+        """The latest "history off" time noted in the pending markers (0: none).
+        Also notes which marker files were read, so that finishing a deletion
+        removes only those, never one written since."""
+        latest, seen = 0, {}
+        for path in (self.pending_path, self.pending_fallback):
+            if path:
+                identity, off_ns = self._read_marker(path)
+                if identity is not None:
+                    seen[path] = identity
+                latest = max(latest, off_ns)
+        self._seen_markers = seen
         return latest
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _marker_lock(directory: str):
+        """Serialize marker changes in `directory` between backends: a lock on the
+        folder itself, so it needs no extra file (the folder may be read-only)."""
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            deadline = time.monotonic() + LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise OSError("marker folder is locked") from None
+                    time.sleep(0.02)
+            yield
+        finally:
+            os.close(fd)  # releases the lock
+
     def _write_marker(self, path: str, off_ns: int) -> None:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            if off_ns:
-                fh.truncate(0)
-                fh.write(b"off %d\n" % off_ns)
-            fh.flush()
-            os.fsync(fh.fileno())
+        """Replace the marker at `path` in one step: another backend sees either the
+        old marker or the complete new one, never an empty file still being
+        written."""
+        directory = os.path.dirname(path)
+        with self._marker_lock(directory):
+            # A later "off" already noted (in either marker) is kept.
+            off_ns = max([off_ns] + [self._read_marker(p)[1] for p in (self.pending_path, self.pending_fallback) if p])
+            tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    if off_ns:
+                        fh.write(b"off %d\n" % off_ns)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            _fsync_dir(directory)
+        self.pending_off_ns = max(self.pending_off_ns, off_ns)
+
+    @staticmethod
+    def _remove_marker_temp_files(path: str) -> None:
+        """Temp files a crashed marker write left behind. Called with the marker
+        lock held, so none is a write in progress."""
+        directory, prefix = os.path.split(path)
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return
+        for name in names:
+            if name.startswith(prefix + ".") and name.endswith(".tmp"):
+                try:
+                    if stat.S_ISREG(os.lstat(os.path.join(directory, name)).st_mode):
+                        os.unlink(os.path.join(directory, name))
+                except OSError:
+                    pass
 
     def mark_history_clear_pending(self, off_ns: int = 0) -> bool:
         """Record that saved history must be deleted, before trying to delete it, so
@@ -631,12 +710,11 @@ class ProfileStore:
         Tries the config folder, then the runtime folder. False when neither could
         be written: then only this process remembers it, and the caller says so."""
         self.history_clear_pending = True
-        off_ns = max(off_ns, self.pending_off_ns, self._read_pending_off() if off_ns else 0)
+        off_ns = max(off_ns, self.pending_off_ns)
         self.pending_off_ns = off_ns
         try:
             os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
             self._write_marker(self.pending_path, off_ns)
-            _fsync_dir(os.path.dirname(self.path))
             return True
         except OSError:
             pass
@@ -649,17 +727,33 @@ class ProfileStore:
             return False
 
     def _history_clear_done(self) -> None:
-        """Drop the pending marker; only then is the deletion reported as done."""
+        """Drop the pending markers this deletion was run for (read under the state
+        lock); only then is the deletion reported as done. A marker written since
+        (another backend turned history off or cleared it meanwhile) stays, so that
+        request is finished on the next try, with its "off"."""
+        seen, newer = self._seen_markers, False
         for path in (self.pending_path, self.pending_fallback):
             if not path:
                 continue
             try:
-                os.unlink(path)
+                with self._marker_lock(os.path.dirname(path)):
+                    self._remove_marker_temp_files(path)
+                    try:
+                        current = _identity(os.lstat(path))
+                    except FileNotFoundError:
+                        continue
+                    if seen.get(path) != current:
+                        newer = True
+                        continue
+                    os.unlink(path)
+                    _fsync_dir(os.path.dirname(path))
             except FileNotFoundError:
-                pass
+                continue  # its folder is gone, and the marker with it
             except OSError as exc:
                 raise ProtocolError("save_failed", "Could not finish deleting the history") from exc
-        _fsync_dir(os.path.dirname(self.path))
+        if newer:
+            self.refresh_pending()  # still pending, with whatever the newer marker says
+            return
         self.history_clear_pending = False
         self.pending_off_ns = 0
 

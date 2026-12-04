@@ -1384,62 +1384,117 @@ def _done_with(side: str, journal: str) -> None:
     _unlink_quietly(journal)  # after the side file: a journal alone is only dropped
 
 
-def _file_identity(path: str) -> dict | None:
-    """A record file's identity: its inode, written at (ns) and bytes' hash."""
+def _fd_identity(fd: int) -> dict | None:
+    """The identity of the file open as `fd`, read from its start."""
+    before = os.fstat(fd)
+    if not stat.S_ISREG(before.st_mode):
+        return None
+    digest, offset = hashlib.sha256(), 0
+    while chunk := os.pread(fd, 1 << 16, offset):
+        digest.update(chunk)
+        offset += len(chunk)
+    after = os.fstat(fd)
+    if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+        return None
+    return {"ino": after.st_ino, "mtime": after.st_mtime_ns, "sha256": digest.hexdigest()}
+
+
+def _file_identity(path: str, reader: int | None = None) -> dict | None:
+    """A record file's identity: its inode, written at (ns) and the hash of all
+    its bytes, whatever its size. None if it is not a regular file, cannot be
+    read, or was written while read. `reader`, the plugin's staged record opened
+    before it took the record's access, reads that file even where the access
+    it carries (write-only, say) would not let it be opened again."""
     try:
-        inode = os.lstat(path).st_ino
+        if reader is not None and os.lstat(path).st_ino == os.fstat(reader).st_ino:
+            return _fd_identity(reader)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return None
-    found = _read_record_file(path)
-    if found is None:
-        return None
-    return {"ino": inode, "mtime": found[1], "sha256": hashlib.sha256(found[0]).hexdigest()}
-
-
-def _same_file(path: str, identity) -> bool:
-    """Whether the file at `path` is exactly that one, untouched since."""
-    if not isinstance(identity, dict):
-        return False
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return False
+        return _fd_identity(fd)
     except OSError:
-        return False
-    current = _file_identity(path)
-    return current is not None and all(current[k] == identity.get(k) for k in ("ino", "mtime", "sha256"))
+        return None
+    finally:
+        os.close(fd)
 
 
-def _undo_swap(side: str, path: str, staged: dict) -> None:
-    """`side` holds the record the staged one displaced: swapped back in, then
-    the file swapped out checked. Unless it is the staged record untouched, it
-    was written since (or replaced): newer, so it goes back in place."""
-    _exchange(side, path)
-    if not _same_file(side, staged):
-        _put_newer_back(side, path, _file_identity(path))
-
-
-def _put_newer_back(side: str, path: str, displaced) -> None:
-    """`side` holds a write another client made into the staged record while it
-    was in place, newer than the displaced record now back at the path. It is
-    given exactly the displaced record's access (owner, group, extended
-    attributes, mode) first; if that cannot be, the displaced record stays.
-    Then swapped in, and the file swapped out checked: unless it is exactly that
-    displaced record, with that same access, it was changed since, and goes back
-    in place."""
+def _identity_or_inode(path: str) -> dict | None:
+    """A record file's whole identity, or, where its bytes cannot be read, its
+    inode alone (enough to tell where it is, not whether it changed)."""
+    found = _file_identity(path)
+    if found is not None:
+        return found
     try:
-        fd = os.open(side, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise OSError(errno.EINVAL, "not a record file")
-            _copy_access_metadata(path, fd)
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        log.warning("kept the connection record whose access could not be carried over: %s", type(exc).__name__)
-        return
+        return {"ino": os.lstat(path).st_ino}
+    except OSError:
+        return None
+
+
+def _whole(identity) -> bool:
+    return isinstance(identity, dict) and all(k in identity for k in ("ino", "mtime", "sha256"))
+
+
+def _same_file(path: str, identity, reader: int | None = None) -> bool | None:
+    """Whether the file at `path` is exactly that one, untouched since: True,
+    False, or None where it cannot be told (an identity or a read missing)."""
+    if not isinstance(identity, dict) or "ino" not in identity:
+        return None
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_ino != identity["ino"]:
+        return False
+    if not _whole(identity):
+        return None
+    current = _file_identity(path, reader)
+    if current is None:
+        return None
+    return all(current[k] == identity[k] for k in ("ino", "mtime", "sha256"))
+
+
+def _put_newer_back(side: str, path: str, displaced, newer, reader: int | None = None) -> bool:
+    """`side` holds `newer`, a record written while the plugin's was in place
+    (into it, or put there by another client), newer than `displaced`, the record
+    at the path before; it stays exactly as it was written, its owner, group,
+    attributes and mode untouched. Swapped in for the displaced record; a record
+    written at the path since is newer still and goes back in place; one removed
+    since stays removed. True once `side` is known to hold only a record that is
+    superseded; False keeps it aside, with its journal, to be put back at the
+    next start. Nothing is moved on a record that cannot be told apart."""
+    if not (_whole(displaced) and _whole(newer)) or _same_file(side, newer, reader) is not True:
+        return False
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True  # removed since, by the client whose it was: it stays removed
     _exchange(side, path)
-    if not _same_file(side, displaced) or _access_metadata(side) != _access_metadata(path):
-        _exchange(side, path)  # it had changed since: newer still, back it goes
+    return _newer_put_in(side, path, displaced, newer, reader)
+
+
+def _newer_put_in(side: str, path: str, displaced: dict, newer: dict, reader: int | None = None) -> bool:
+    """Just after the newer record was swapped in: `side` holds what the path
+    held. The displaced record untouched is superseded; anything else was
+    written at the path since, newer still, and goes back in place. What cannot
+    be told is kept aside, and nothing moves."""
+    same = _same_file(side, displaced, reader)
+    if same is None:
+        return False
+    if same:
+        return True
+    _exchange(side, path)
+    return _same_file(side, newer, reader) is True
+
+
+def _keep_newer(side: str, path: str, journal: str, entry: dict, displaced, reader: int | None = None) -> bool:
+    """`side` holds a record newer than `displaced`: its identity journaled
+    first, then put back in place (_put_newer_back)."""
+    newer = _file_identity(side, reader)
+    _write_journal(journal, dict(entry, displaced=displaced, newer=newer))
+    return _put_newer_back(side, path, displaced, newer, reader)
 
 
 def _xattrs(target) -> dict:
@@ -1527,6 +1582,7 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
     staged = {"kind": "swap", "sha256": hashlib.sha256(data).hexdigest()}
     _write_journal(journal, staged)  # before the side file exists
     holds = "disposable"  # what `side` holds: the plugin's bytes so far
+    reader = None
     try:
         # Over a record, created open to no one else (a default ACL masked off
         # too) until it carries that record's access; with no record, as
@@ -1534,6 +1590,7 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
         fd = os.open(side, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o666 if current is None else 0o600)
         with os.fdopen(fd, "wb") as fh:
+            reader = os.open(side, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)  # before it takes the record's access
             if current is not None:
                 try:  # as Proton's in-place write keeps it: owner, group, ACL, attributes, mode
                     _copy_access_metadata(path, fh.fileno())
@@ -1555,11 +1612,14 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
             except OSError as exc:
                 log.warning("left the connection record as it is: %s", type(exc).__name__)
                 return False
+        holds = "swapping"  # until the swap is known to have happened or not: kept
         try:
             _exchange(side, path)
         except FileNotFoundError:
+            holds = "disposable"
             return False  # removed meanwhile, by the client whose it was
         except OSError as exc:
+            holds = "disposable"
             log.warning("left the connection record as it is: %s", type(exc).__name__)
             return False  # no swapping in one step here (the filesystem, the C library)
         holds = "replaced"
@@ -1577,7 +1637,7 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
             _write_journal(journal, dict(staged, committed=True))
             holds = "disposable"
             return True
-        displaced = _file_identity(side)
+        displaced = _identity_or_inode(side)
         _write_journal(journal, dict(staged, displaced=displaced))
         try:
             _exchange(side, path)  # not the plugin's to replace: back it goes
@@ -1585,11 +1645,21 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
             holds = "disposable"
             return False  # removed meanwhile, by the client whose it was: it stays removed
         holds = "plugin's, or newer"
-        if not _same_file(side, staged):
-            _put_newer_back(side, path, displaced)  # written into while in place: the newest
+        untouched = _same_file(side, staged, reader)
+        if untouched is None:
+            return False  # cannot be told: kept aside, for the next start
+        if not untouched:  # written while in place: the newest
+            try:
+                if not _keep_newer(side, path, journal, staged, displaced, reader):
+                    return False
+            except OSError as exc:
+                log.warning("could not put back a newer connection record: %s", type(exc).__name__)
+                return False
         holds = "disposable"
         return False
     finally:
+        if reader is not None:
+            os.close(reader)
         if holds == "disposable":
             _done_with(side, journal)
         else:
@@ -1673,22 +1743,52 @@ def _recover_one(path: str, side: str, entry: dict) -> None:
     if "ino" not in entry:
         _unlink_quietly(side)  # stopped while staging: it holds the plugin's bytes
         return
+    journal = _journal_path(side)
     try:
         at_path = os.lstat(path)
     except FileNotFoundError:
         at_path = None
     if at_path is not None and not stat.S_ISREG(at_path.st_mode):
         return  # something else there: left as it is
-    if os.lstat(side).st_ino == entry["ino"]:
-        # The staged record: never moved, or swapped back.
-        if not _same_file(side, entry) and at_path is not None:
-            _put_newer_back(side, path, entry.get("displaced"))  # written into while in place
-        _unlink_quietly(side)
+    side_ino = os.lstat(side).st_ino
+    displaced, newer = entry.get("displaced"), entry.get("newer")
+    if not (isinstance(displaced, dict) and "ino" in displaced):
+        if side_ino == entry["ino"]:
+            # The plugin's own record, never moved or swapped back: dropped only
+            # while untouched.
+            if "displaced" not in entry or _same_file(side, entry) is True:
+                _unlink_quietly(side)
+            return
+        # Swapped in, not yet decided: `side` holds the record it displaced.
+        if at_path is None:
+            _unlink_quietly(side)  # removed meanwhile: it stays removed
+            return
+        displaced = _identity_or_inode(side)
+        entry = dict(entry, displaced=displaced)
+        _write_journal(journal, entry)  # what it is, before it moves again
+    if _whole(newer) and (side_ino == displaced["ino"]
+                          or (at_path is not None and at_path.st_ino == newer["ino"])):
+        # Stopped just after the newer record went in (whatever has been written
+        # at the path since, newer still).
+        if _newer_put_in(side, path, displaced, newer):
+            _unlink_quietly(side)
         return
-    # The record the staged one displaced, not yet decided.
-    if at_path is not None:
-        _undo_swap(side, path, entry)
-    _unlink_quietly(side)  # or, with nothing at the path, removed meanwhile: it stays removed
+    if side_ino == displaced["ino"]:  # the displaced record is aside
+        if not _whole(displaced) and _file_identity(side) is not None:
+            displaced = _file_identity(side)  # readable now
+            entry = dict(entry, displaced=displaced)
+            _write_journal(journal, entry)
+        if at_path is None:
+            _unlink_quietly(side)  # removed meanwhile: it stays removed
+            return
+        _exchange(side, path)  # swapped back in
+    # `side` holds what the path held: the plugin's record untouched, or newer.
+    untouched = _same_file(side, entry)
+    if untouched is None:
+        log.warning("kept a connection record aside that cannot be told apart")
+    elif untouched or (_put_newer_back(side, path, displaced, newer) if _whole(newer)
+                       else _keep_newer(side, path, journal, entry, displaced)):
+        _unlink_quietly(side)
 
 
 def _recover_side_records(path: str) -> None:

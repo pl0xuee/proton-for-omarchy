@@ -37,6 +37,7 @@ class FakeConnector:
     is_connection_active = False
     is_connected = False
     is_split_tunneling_available = True
+    current_connection = None
 
     def iter_available_protocols(self, group):
         return []
@@ -134,6 +135,28 @@ class SettingsCompatTests(unittest.TestCase):
         self.assertTrue(reply["heldForOtherClient"])
         self.assertFalse(reply["appliedLive"])
         self.assertFalse(protections.held)
+
+    def test_a_save_never_disconnects_another_clients_tunnel(self):
+        import proton_client
+        protections = self.client.protections = proton_client._SharedProtections()
+        foreign = protections.foreign = object()
+        self.client.connector.current_connection = foreign
+        self.client.connector.is_connection_active = True
+        self.client.connector.is_connected = True
+
+        async def no_disconnect():
+            raise AssertionError("an adopted tunnel was disconnected")
+        self.client.disconnect = no_disconnect
+        for force in (False, True):
+            reply = self.run_async(self.client.set_setting("killswitch", 2, force, False))
+            self.assertTrue(reply["heldForOtherClient"])
+            self.assertFalse(reply["disconnected"])
+            self.assertFalse(reply["requiresReconnect"])
+            self.assertFalse(reply["appliedLive"])
+        self.assertEqual(self.client.api.saved.killswitch, 2)  # saved for the next connection
+        reply = self.run_async(self.client.set_setting("ipv6", True, False, False))
+        self.assertFalse(reply["requiresReconnect"])
+        self.assertEqual(self.client.requires_reconnect, set())
 
     def test_recommended_keeps_rules_but_switches_them_off(self):
         self.run_async(self.client.set_setting("recommended", None, False, False))

@@ -297,8 +297,11 @@ class _SharedProtections:
       split tunneling: left as they are while a Proton tunnel is up or another
       client runs.
     - A connection found on record at the start that the plugin did not start is
-      another client's: the connector follows it, and when that client
-      disconnects or switches servers, the tear-down is left to it while it runs.
+      another client's: the connector follows it, but none of its automatic
+      steps (the start, the tear-down when it ends, settings, certificates)
+      touches it, whether or not that client still runs. Only the user
+      disconnecting or replacing it from the panel tears it down, and then only
+      when that client is not running to do so itself.
     - A setting saved, or a certificate refreshed, while the plugin has no
       connection of its own up (or follows another client's): Proton applies it
       to the kill switch, split tunneling and the current connection, which are
@@ -309,6 +312,7 @@ class _SharedProtections:
 
     def __init__(self) -> None:
         self.foreign = None  # the other client's connection, found on record at the start
+        self.releasing = None  # ... once the user disconnected or replaced it from the panel
         self.held = False  # a setting or certificate step was left undone for another client
         self._started = False
         self._start_undo: list[Callable[[], None]] | None = None
@@ -322,8 +326,36 @@ class _SharedProtections:
         if connection is None or (applying and int(getattr(state, "type", -1)) == 0):
             return _another_client_active  # no connection of the plugin's own is up
         if connection is self.foreign:
-            return _other_client_running  # proton0 is that client's own tunnel
+            if self.releasing is connection:
+                # The user disconnects or replaces it from the panel: Proton's
+                # clean-up runs unless that client is there to do its own.
+                return _other_client_running
+            # Nothing else of the plugin's touches it, whether or not that client
+            # still runs (the CLI exits once connected): a tunnel that drops keeps
+            # that client's kill switch on, as a kill switch should.
+            return _always
         return None
+
+    @staticmethod
+    def _mark_own(state, connection) -> None:
+        """A connection the plugin's connector brought up is the plugin's own,
+        marked as such even when the connect that asked for it was cancelled
+        meanwhile: after a shell restart it is never taken for another client's."""
+        if connection is None or int(getattr(state, "type", -1)) != 2:
+            return
+        connection_id = _connection_id(connection)
+        if connection_id and connection_id != _read_owned_id():
+            _write_owned_id(connection_id)
+
+    def is_foreign(self, connection) -> bool:
+        return connection is not None and connection is self.foreign
+
+    def release_foreign(self, connection) -> None:
+        """The user disconnects or replaces the connection from the panel. It
+        stays released until it has ended: a cancel, a timeout or a later action
+        can finish the user's request after the call that made it returned."""
+        if self.is_foreign(connection):
+            self.releasing = connection
 
     def _guard(self, context, connection, connector, check, undo: list) -> _StepGuard:
         guard = _StepGuard(check)
@@ -355,7 +387,9 @@ class _SharedProtections:
                     protections.foreign = connection
             check = protections._other_client_check(state)
             if check is None or context is None:
-                return await update(state, *args, **kwargs)
+                result = await update(state, *args, **kwargs)
+                protections._mark_own(state, connection)
+                return result
             undo: list[Callable[[], None]] = []
             protections._guard(context, connection, None, check, undo)
             if starting and protections._start_undo is not None:
@@ -396,6 +430,10 @@ class _SharedProtections:
     def end_start(self) -> None:
         undo, self._start_undo = self._start_undo or [], None
         _undo_all(undo)
+
+
+def _always() -> bool:
+    return True
 
 
 def _undo_all(undo: list) -> None:
@@ -1637,6 +1675,12 @@ class ProtonClient:
         if guard is not None:
             guard.install(self.connector)
             self._login_guard = guard
+        # Connecting from the panel while following another client's connection
+        # replaces it: the user's own action, so its tear-down is not held back.
+        # (Connect at login never replaces it: _require_no_tunnel.)
+        protections = getattr(self, "protections", None)
+        if protections is not None and not wait_for_network:
+            protections.release_foreign(self.connector.current_connection)
         try:
             return await self._start_connection(logical, resolved, vpn_server, settings, guard)
         finally:
@@ -1707,6 +1751,12 @@ class ProtonClient:
         Proton's tunnel device, which a new connection would take over."""
         if self.connector.is_connection_active or _tunnel_device_up():
             raise ProtocolError("already_connected", "A VPN connection is already up")
+        protections = getattr(self, "protections", None)
+        if protections is not None and protections.is_foreign(self.connector.current_connection) \
+                and int(getattr(self.connector.current_state, "type", 0)) != 0:
+            # Another client's connection that has not ended (one that failed, say,
+            # its kill switch still on): never replaced by an automatic connect.
+            raise _stand_down_error()
         if _other_client_running():
             # It may be connecting, with the shared kill switch on before its tunnel
             # appears; connecting to it is left to that client.
@@ -1780,6 +1830,12 @@ class ProtonClient:
         states = self.mods["states"]
         if isinstance(self.connector.current_state, states.Disconnected):
             return {"disconnected": True}
+        protections = getattr(self, "protections", None)
+        if protections is not None:
+            protections.release_foreign(self.connector.current_connection)
+        return await self._disconnect(states)
+
+    async def _disconnect(self, states) -> dict:
         # A Disconnecting state with a queued reconnection (a server switch)
         # ignores the Down event and lands on Connected; disconnect that too.
         for _attempt in range(2):
@@ -1795,9 +1851,13 @@ class ProtonClient:
             finally:
                 if not waiter.done():
                     waiter.cancel()
-            if int(state.type) != 2:
+            switching = int(state.type) == 0 and \
+                getattr(getattr(state, "context", None), "reconnection", None) is not None
+            if int(state.type) != 2 and not switching:
                 break
-        if int(state.type) == 2:
+            # Connected again, or the old connection ended with a new one queued
+            # (a server switch): that one comes up next, so disconnect it too.
+        if int(state.type) == 2 or switching:
             raise ProtocolError("disconnect_failed", "The connection came back up; try again")
         if int(state.type) == 4:
             raise ProtocolError("disconnect_failed", self.last_state.get("errorMessage") or "Disconnecting failed")
@@ -1883,8 +1943,13 @@ class ProtonClient:
         if key in PAID_KEYS and tier < 1:
             raise ProtocolError("upgrade_required", "This setting needs a paid Proton VPN plan")
         settings = await self.api.load_settings()
-        active = bool(self.connector.is_connection_active)
-        connected = bool(self.connector.is_connected)
+        protections = getattr(self, "protections", None)
+        # Following another client's tunnel: a save never disconnects or replaces
+        # it, so a change that needs that waits for the plugin's next connection.
+        adopted = protections is not None and protections.is_foreign(self.connector.current_connection) \
+            and bool(self.connector.is_connection_active)
+        active = bool(self.connector.is_connection_active) and not adopted
+        connected = bool(self.connector.is_connected) and not adopted
         st = settings.features.split_tunneling
         needs_disconnect = False
         reconnect_keys: set[str] = {key} if key in RECONNECT_KEYS else set()
@@ -1955,7 +2020,6 @@ class ProtonClient:
             await self.disconnect()
             active = connected = False
 
-        protections = getattr(self, "protections", None)
         if protections is not None:
             protections.take_held()  # only what this save leaves undone
         try:
@@ -1965,7 +2029,7 @@ class ProtonClient:
         # Saved, but with another client active, not applied to the kill switch or
         # split tunneling it may be using: the panel says so, and it applies from
         # the plugin's next connection.
-        held = protections.take_held() if protections is not None else False
+        held = (protections.take_held() if protections is not None else False) or adopted
         requires_reconnect = active and bool(reconnect_keys)
         if requires_reconnect:
             self.requires_reconnect.update(reconnect_keys)

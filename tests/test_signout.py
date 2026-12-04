@@ -796,7 +796,8 @@ class SignOutTests(unittest.TestCase):
             loop.run_until_complete(connector._on_connection_event(
                 events.Disconnected(events.EventContext(connection=connection))))
         return SimpleNamespace(log=log, connector=connector, run=loop.run_until_complete, protections=protections,
-                               settings=settings, disconnected_elsewhere=disconnected_elsewhere)
+                               settings=settings, disconnected_elsewhere=disconnected_elsewhere,
+                               Connection=Connection, states=states, events=events)
 
     def test_proton_starting_with_nothing_on_record_resets_protections_only_with_no_other_client(self):
         real = self.real_connector()
@@ -814,13 +815,104 @@ class SignOutTests(unittest.TestCase):
         self.assertEqual(real.log, [])
         self.assertEqual(int(real.connector.current_state.type), 0)
 
-    def test_proton_tears_down_a_connection_left_without_its_client(self):
-        # The app quit with its tunnel up; nobody else will tidy up when it ends.
+    def test_another_clients_tunnel_is_left_alone_after_that_client_exits(self):
+        # The CLI exits once connected; its tunnel stays up with its kill switch.
         real = self.real_connector(on_record=True)
-        real.log.clear()
-        real.disconnected_elsewhere()
-        for step in ("record removed", "kill switch off", "ipv6 protection off", "split tunneling cleared"):
-            self.assertIn(step, real.log)
+        self.assertEqual(real.log, [])  # the start
+        real.run(real.connector.apply_settings(real.settings()))
+        real.run(real.connector.update_credentials())
+        self.assertEqual(real.log, [])  # settings and certificates
+        self.assertTrue(real.protections.take_held())
+        real.disconnected_elsewhere()  # the tunnel drops: its kill switch stays on
+        self.assertEqual(real.log, [])
+
+    def test_disconnecting_another_clients_tunnel_from_the_panel_tidies_up_only_without_it(self):
+        for client in ("gone", "running"):
+            with self.subTest(client=client):
+                real = self.real_connector(on_record=True)
+                if client == "running":
+                    self.app_starts()  # it tidies up after its own tunnel
+                real.protections.release_foreign(real.connector.current_connection)
+                # A cancelled or timed-out disconnect or replace returns before the
+                # tunnel ends: the user's request still holds when it does.
+                real.disconnected_elsewhere()
+                if client == "gone":
+                    for step in ("record removed", "kill switch off", "ipv6 protection off",
+                                 "split tunneling cleared"):
+                        self.assertIn(step, real.log)
+                else:
+                    self.assertEqual(real.log, [])
+
+    def test_the_panels_disconnect_and_connect_release_another_clients_tunnel(self):
+        protections = self.client.protections = proton_client._SharedProtections()
+        foreign = protections.foreign = SimpleNamespace()
+        seen = []
+
+        class Disconnected:
+            pass
+        self.client.mods = dict(self.client.mods or {}, states=SimpleNamespace(Disconnected=Disconnected))
+        self.client.import_error = None
+        self.client.connector = SimpleNamespace(current_state=object(), current_connection=foreign)
+
+        async def disconnect(states):
+            seen.append(protections.releasing)
+            return {"disconnected": True}
+        self.client._disconnect = disconnect
+        asyncio.run(ProtonClient.disconnect(self.client))  # the real one: setUp stands in for it
+        self.assertEqual(seen, [foreign])
+        self.assertIs(protections.releasing, foreign)  # until it has ended
+        source = inspect.getsource(ProtonClient._connect)
+        self.assertIn("if protections is not None and not wait_for_network:\n"
+                      "            protections.release_foreign(self.connector.current_connection)", source)
+
+    def test_a_connection_the_plugin_brought_up_is_marked_its_own(self):
+        # Even when the connect that asked for it was cancelled before it came up.
+        from unittest import mock
+        real = self.real_connector()
+        written = []
+        connection = real.Connection()
+        with mock.patch.object(proton_client, "_write_owned_id", written.append):
+            real.run(real.connector._update_state(real.states.Connected(real.states.StateContext(
+                event=real.events.Connected(real.events.EventContext(connection=connection)),
+                connection=connection))))
+        self.assertEqual(written, [real.Connection._unique_id])
+        self.assertFalse(real.protections.is_foreign(connection))
+
+    def test_connect_at_login_never_replaces_another_clients_failed_connection(self):
+        protections = self.client.protections = proton_client._SharedProtections()
+        foreign = protections.foreign = SimpleNamespace()
+        for state_type, refused in ((4, True), (1, True), (0, False)):
+            with self.subTest(state=state_type):
+                self.client.connector = SimpleNamespace(
+                    is_connection_active=False, current_connection=foreign,
+                    current_state=SimpleNamespace(type=state_type))
+                if refused:
+                    with self.assertRaises(ProtocolError) as caught:
+                        self.client._require_no_tunnel()
+                    self.assertEqual(caught.exception.code, "other_client")
+                else:
+                    self.client._require_no_tunnel()
+
+    def test_a_disconnect_during_a_server_switch_disconnects_the_new_connection_too(self):
+        client = self.client
+        sequence = [SimpleNamespace(type=0, context=SimpleNamespace(reconnection=object())),
+                    SimpleNamespace(type=0, context=SimpleNamespace(reconnection=None))]
+        calls = []
+
+        async def wait_state(types, timeout, old_conn=None):
+            await asyncio.sleep(0)
+            return sequence[len(calls) - 1]
+
+        async def connector_disconnect():
+            calls.append("down")
+        client._wait_state = wait_state
+        client.connector = SimpleNamespace(disconnect=connector_disconnect)
+        self.assertEqual(asyncio.run(ProtonClient._disconnect(client, None)), {"disconnected": True})
+        self.assertEqual(calls, ["down", "down"])
+        sequence[1] = sequence[0]  # still switching after the second try: not reported as disconnected
+        calls.clear()
+        with self.assertRaises(ProtocolError):
+            asyncio.run(ProtonClient._disconnect(client, None))
 
     def test_proton_tears_down_the_plugins_own_connection_with_another_client_open(self):
         real = self.real_connector(on_record=True, owned=True)

@@ -360,7 +360,7 @@ class _SharedProtections:
         self._persistence = None  # Proton's connection record, shared by every client
         self.taking_over = False  # the user changes the Kill Switch from the panel
         self._last_type: int | None = None
-        self._snapshots: list[tuple[object, tuple | None]] = []  # (connection, record when it appeared)
+        self._snapshots: list[dict] = []  # per connection: the record when it appeared, its id
         self._started = False
         self._start_undo: list[Callable[[], None]] | None = None
 
@@ -463,12 +463,30 @@ class _SharedProtections:
             return ("absent",)
         return record
 
+    def _entry(self, connection) -> dict | None:
+        return next((e for e in self._snapshots if e["connection"] is connection), None)
+
     def note(self, connection) -> None:
-        """The record as it was when this connection first appeared."""
-        if connection is None or any(seen is connection for seen, _ in self._snapshots):
+        """The record as it was when this connection first appeared, and the
+        connection's id while it has one: Proton clears it (stop, removing the
+        record) before the rest of a tear-down, which still needs it."""
+        if connection is None:
             return
-        self._snapshots.append((connection, self._record()))
-        del self._snapshots[:-8]  # the current connection and a few before it
+        entry = self._entry(connection)
+        if entry is None:
+            entry = {"connection": connection, "record": self._record(), "id": "", "removed": False}
+            self._snapshots.append(entry)
+            del self._snapshots[:-8]  # the current connection and a few before it
+        self._id_of(connection, entry)
+
+    def _id_of(self, connection, entry: dict | None = None) -> str:
+        entry = entry if entry is not None else self._entry(connection)
+        live = _connection_id(connection)
+        if entry is None:
+            return live
+        if live:
+            entry["id"] = live
+        return entry["id"]
 
     async def superseded(self, connection) -> bool:
         """Since this connection appeared, Proton's record changed for another one:
@@ -477,41 +495,61 @@ class _SharedProtections:
         change or write over. Unless ownership is clear, the step waits for it:
         a record being written is read again, and one that still cannot be read,
         or that is gone while another client runs (connecting, its record not yet
-        written), counts as another connection's. A record that was already
-        there when this connection appeared (one from before a reboot) is no sign."""
-        connection_id = _connection_id(connection)
+        written), counts as another connection's. So does a tunnel that is up
+        after this connection removed its own record (another client's, its
+        record not yet written). A record that was already there when this
+        connection appeared (one from before a reboot) is no sign."""
+        entry = self._entry(connection)
+        connection_id = self._id_of(connection, entry)
         if self._persistence is None or not connection_id:
             return False
-        before = next((snap for seen, snap in self._snapshots if seen is connection), None)
+        before = entry["record"] if entry is not None else None
+        removed = entry is not None and entry["removed"]
         for attempt in range(RECORD_SETTLE_TRIES):
             raw = self._record()
             if before is not None and raw == before:
-                return False
-            record = self._broken_as_absent(raw)
-            if record[0] == "valid":
-                return bool(record[1]) and record[1] not in (connection_id, _read_owned_id())
-            if record[0] == "absent":
-                # A record that named a connection has gone (or broke): a client
-                # connecting has none yet, so while one runs it may be its turn.
-                return before is not None and before[0] == "valid" and _other_client_running()
+                if not (removed and _tunnel_device_up()):
+                    return False
+                # proton0 after this connection's own stop and record removal: once
+                # it has had a moment to go, it is another client's tunnel.
+            else:
+                record = self._broken_as_absent(raw)
+                if record != raw:
+                    return False  # left broken, its writer gone: nobody's, as Proton reads it
+                if record[0] == "valid":
+                    return bool(record[1]) and record[1] not in (connection_id, _read_owned_id())
+                if record[0] == "absent":
+                    # A record that named a connection has gone (or broke): a client
+                    # connecting has none yet, so while one runs it may be its turn.
+                    return before is not None and before[0] == "valid" and _other_client_running()
             if attempt + 1 < RECORD_SETTLE_TRIES:
                 await asyncio.sleep(RECORD_SETTLE_DELAY)
-        return True  # still unreadable: whose connection is on record is unknown
+        return True  # still unreadable, or a tunnel still up: whose it is is unknown
 
     def _unless_superseded(self, check, connection) -> Callable[[], Any]:
         """Every step for this connection stands down, whoever's it was and
-        whatever ended it, once another connection is on record. Ownership is
-        decided once per step, at its first protected call, before the step's own
-        changes to the record (its tear-down removing it) can blur it."""
-        decided: list[bool] = []
-
+        whatever ended it, once another connection is on record. Asked again
+        before each shared operation (another client can take over between two
+        of them); once it stands down, the step stays stood down (_StepGuard)."""
         async def other_client() -> bool:
             if check is not None and check():
                 return True
-            if not decided:
-                decided.append(await self.superseded(connection))
-            return decided[0]
+            return await self.superseded(connection)
         return other_client
+
+    def rebase(self, connection, removed: bool) -> None:
+        """The step's own record change for this connection (Proton removing it
+        in a tear-down, or writing it): the new baseline, so the next check does
+        not take it for another client's. Each counts only if it took place: a
+        removal if the record is gone, a write if it names this connection."""
+        entry = self._entry(connection)
+        if entry is None:
+            return
+        record = self._record()
+        if removed and record == ("absent",):
+            entry["record"], entry["removed"] = record, True
+        elif not removed and record[0] == "valid" and record[1] == self._id_of(connection, entry):
+            entry["record"], entry["removed"] = record, False
 
     def _another_client_involved(self) -> bool:
         if self.taking_over:  # the user's own Kill Switch change: theirs to make
@@ -538,8 +576,19 @@ class _SharedProtections:
             for name in ("add_persistence", "remove_persistence", "update_settings", "update_credentials"):
                 original = getattr(connection, name, None)
                 if callable(original):
-                    _shadow(connection, name, _unless_tripped(guard, original), undo)
+                    step = _unless_tripped(guard, original)
+                    if name in ("add_persistence", "remove_persistence"):
+                        step = self._rebasing(step, guard, connection, name == "remove_persistence")
+                    _shadow(connection, name, step, undo)
         return guard
+
+    def _rebasing(self, step, guard: _StepGuard, connection, removed: bool):
+        async def call(*args, **kwargs):
+            result = await step(*args, **kwargs)
+            if not guard.tripped:
+                self.rebase(connection, removed)
+            return result
+        return call
 
     def install(self, connector) -> None:
         protections = self

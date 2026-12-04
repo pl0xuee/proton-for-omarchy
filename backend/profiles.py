@@ -189,6 +189,12 @@ class ProfileStore:
         # When history was last cleared (s). Saved in the file, so any backend that
         # still holds a connection begun before then never saves it afterwards.
         self.history_cleared_at = 0
+        # Whether history may be kept, as last set by any backend (None: never set,
+        # an older file). Saved in the file and checked on every locked write, so a
+        # backend with a stale "on" can never save a connection after another one
+        # turned history off and finished deleting it.
+        self.history_allowed: bool | None = None
+        self.history_changed_ns = 0  # when it was last set (ns); a later change wins
         # True while the state file exists but could not be read: writing then
         # would replace the user's saved favorites and history with empty lists.
         self.unreadable = False
@@ -290,6 +296,10 @@ class ProfileStore:
         self.dismissed_update = dismissed if isinstance(dismissed, str) and _VERSION_RE.fullmatch(dismissed) else ""
         self.history = self._sanitize_history(raw.get("history"))
         self.history_cleared_at = _safe_ts(raw.get("historyClearedAt"))
+        allowed = raw.get("historyEnabled")
+        self.history_allowed = allowed if isinstance(allowed, bool) else None
+        changed = raw.get("historyChangedNs")
+        self.history_changed_ns = changed if isinstance(changed, int) and 0 <= changed < 2**63 else 0
 
     def _set_aside(self, seen: tuple | None) -> bool | None:
         """Move the rejected state file we read (`seen`) to a free `.corrupt` name,
@@ -433,7 +443,9 @@ class ProfileStore:
         os.makedirs(directory, mode=0o700, exist_ok=True)
         payload = json.dumps({"version": STATE_VERSION, "favorites": self.favorites,
                               "recents": self.recents, "dismissedUpdate": self.dismissed_update,
-                              "history": self.history, "historyClearedAt": self.history_cleared_at},
+                              "history": self.history, "historyClearedAt": self.history_cleared_at,
+                              "historyEnabled": self.history_allowed,
+                              "historyChangedNs": self.history_changed_ns},
                              indent=1, ensure_ascii=False)
         fd, tmp = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX, dir=directory)
         try:
@@ -546,8 +558,8 @@ class ProfileStore:
         entry = self._history_entry(session)
         if entry is None:
             return
-        if self.history_clear_pending or entry["start"] < self.history_cleared_at:
-            return  # a deletion is outstanding, or this connection began before the last clear
+        if self.history_allowed is False or self.history_clear_pending or entry["start"] < self.history_cleared_at:
+            return  # history is off, a deletion is outstanding, or this began before the last clear
         if any(h["server"] == entry["server"] and h["start"] == entry["start"] for h in self.history):
             return  # another bridge (overlapping during a reload) already saved this session
         previous = self.history
@@ -595,11 +607,12 @@ class ProfileStore:
         _fsync_dir(os.path.dirname(self.path))
         self.history_clear_pending = False
 
-    @_mutation(before_load=lambda store, backups=True: store._remove_backups() if backups else None)
-    def clear_history(self, backups: bool = True) -> None:
+    @_mutation(before_load=lambda store, backups=True, **_: store._remove_backups() if backups else None)
+    def clear_history(self, backups: bool = True, disable: bool = False) -> None:
         """Delete saved history and recents. `backups=False` leaves `.corrupt` backups
         alone; only for re-applying "history is off" at startup, when they cannot
-        hold history this backend was asked to delete (no deletion is pending)."""
+        hold history this backend was asked to delete (no deletion is pending).
+        `disable` also records, in the same write, that history is off."""
         # Runs on a fresh, confirmed read (see _mutation), so entries another bridge
         # saved are cleared too. Done without writing only when there is no state
         # file at all; otherwise the file is rewritten without history, which also
@@ -613,15 +626,38 @@ class ProfileStore:
         self._remove_stale_temp_files()
         # Recents (where and when you last connected) are connection history too.
         # Always written (even with no file yet): the clear time must be on disk.
-        previous = self.history, self.recents, self.history_cleared_at
+        previous = (self.history, self.recents, self.history_cleared_at,
+                    self.history_allowed, self.history_changed_ns)
         self.history, self.recents = [], []
         self.history_cleared_at = int(time.time())
+        if disable:
+            self.history_allowed = False
+            self.history_changed_ns = time.time_ns()
         try:
             self.save()
         except ProtocolError:
-            self.history, self.recents, self.history_cleared_at = previous
+            (self.history, self.recents, self.history_cleared_at,
+             self.history_allowed, self.history_changed_ns) = previous
             raise
         self._history_clear_done()
+
+    @_mutation
+    def allow_history(self, requested_ns: int) -> bool:
+        """Record that history is on (any backend may save connections again), as
+        asked at `requested_ns`. A change made after that (history turned off, in
+        any backend) wins: then nothing is written and False is returned."""
+        if self.history_changed_ns > requested_ns:
+            return False
+        if self.history_allowed is True:
+            return True
+        previous = self.history_allowed, self.history_changed_ns
+        self.history_allowed, self.history_changed_ns = True, requested_ns
+        try:
+            self.save()
+        except ProtocolError:
+            self.history_allowed, self.history_changed_ns = previous
+            raise
+        return True
 
     def find(self, profile_id: str) -> dict | None:
         for item in self.favorites + self.recents:
@@ -633,8 +669,8 @@ class ProfileStore:
     def add_recent(self, label: str, target: dict, detail: str = "") -> None:
         if target.get("targetType") in ("profile", "fastest", "random"):
             return
-        if self.history_clear_pending:
-            return  # a history deletion (another backend's, too) is still outstanding
+        if self.history_allowed is False or self.history_clear_pending:
+            return  # history is off or a deletion is outstanding (in any backend)
         key = target_key(target)
         previous = self.recents
         recents = [r for r in self.recents if r["key"] != key]

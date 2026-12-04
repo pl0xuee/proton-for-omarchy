@@ -115,7 +115,7 @@ Set these from the panel's Settings tab, or in the bar widget settings:
 - `connectOnStartup`: `off`, `fastest` or `last`. Connects once per login session when you sign in to your desktop, retrying for about a minute while the network comes up. Shell reloads never reconnect.
 - `showCountryCode`: show the country code next to the icon while connected
 - `connectedIconTint`: `accent`, `foreground` or `semantic` (the theme's green)
-- `showNotifications`: desktop notifications on connect, disconnect and errors (sent as transient while connection history is off, so the shell does not keep them in its notification history)
+- `showNotifications`: desktop notifications on connect, disconnect and errors (sent by the backend over D-Bus, so their text never appears in process arguments; transient while connection history is off, so the shell does not keep them in its notification history)
 - `bandwidthPolling`: live traffic speed while the panel is open
 - `autoRefreshServers`: refresh server loads in the background
 - `checkForUpdates`: check GitHub for a newer release twice a day (default on)
@@ -124,11 +124,11 @@ Set these from the panel's Settings tab, or in the bar widget settings:
 
 ## Privacy and security
 
-- Your Proton session lives only in the system keyring, managed by Proton's own libraries. Passwords, 2FA codes and security key PINs travel only over a private pipe to the backend. They never go into command lines, environment variables, files or logs, and the panel clears them on submit, on error and on close.
+- Your Proton session lives only in the system keyring, managed by Proton's own libraries. The plugin stores it there base64-encoded (prefixed `proton-for-omarchy:b64:`): gnome-keyring mangles the line breaks in Proton's session when the keyring has no password, as Omarchy's default keyring does, and that can make the whole keyring unreadable after its next restart, for every app. Sessions saved the old way are converted when read. The official Proton VPN app cannot reuse a session saved by the plugin, so you sign in to each separately. Passwords, 2FA codes and security key PINs travel only over a private pipe to the backend. They never go into command lines, environment variables, files or logs, and the panel clears them on submit, on error and on close.
 - Apart from Proton, the plugin's only network request is the optional update check: an anonymous HTTPS request to the GitHub releases API, from which it reads only the version tag. Turn it off with `checkForUpdates`. There are no IP lookups. The VPN IP shown comes from Proton's connection details or server list, and your real IP is never displayed.
 - Ping sort opens a plain TCP connection to Proton servers' own addresses from the server list, and only when you pick it.
 - Favorites, recents and the connection history (server, start and end time, data used) are stored in `~/.config/omarchy/proton-for-omarchy-state.json`, which is written atomically with `0600` permissions. Nothing in it leaves your computer.
-- **Keep connection history** covers everything about where and when you connect: the history list and the recents on Home. With it off, neither is kept, and turning it off deletes both, including the connection that is up at the time. If the deletion cannot finish (for example the file is unreadable), Settings says so, nothing new is recorded, and it is retried, even after a restart, until it succeeds. With **Connect when you log in** set to the last server and history off, the plugin has no last server to use and connects to the fastest one.
+- **Keep connection history** covers everything about where and when you connect: the history list and the recents on Home. With it off, neither is kept, and turning it off deletes both, including the connection that is up at the time. The choice is also saved in the state file, so a second backend (briefly running during a shell reload) never saves anything after another one turned history off. If the deletion cannot finish (for example the file is unreadable), Settings says so, nothing new is recorded, and it is retried, even after a restart, until it succeeds. With **Connect when you log in** set to the last server and history off, the plugin has no last server to use and connects to the fastest one.
 
 ## Troubleshooting
 
@@ -136,6 +136,7 @@ Open **Account → System health** for a check of NetworkManager, the keyring, t
 
 - *"Proton VPN libraries" failing*: install `proton-vpn-gtk-app` or `proton-vpn-cli`.
 - *Keyring errors*: install and unlock a Secret Service keyring, such as `gnome-keyring`.
+- *Apps lost their saved logins after using an older version*: versions before 1.1.11 could leave Proton's session in a form that breaks a keyring without a password. If `journalctl --user -u gnome-keyring-daemon` says `keyring was in an invalid or unrecognized format`, update the plugin, back up `~/.local/share/keyrings/Default_keyring.keyring`, remove the `Password for 'proton-sso-account-…' on 'Proton'` entry from it, restart `gnome-keyring-daemon`, and sign in again.
 - *Split Tunneling unavailable*: `sudo systemctl enable --now proton.VPN.service`.
 - *The backend keeps stopping*: use **Restart backend**, then check `journalctl --user -b | grep proton-for-omarchy`.
 

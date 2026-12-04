@@ -29,8 +29,9 @@ if grep -nE 'duration:\s*[0-9]' $qml_files; then bad "bare numeric animation dur
 if grep -nE '"(ba)?sh"\s*,\s*"-c"|bash -c|sh -c' $qml_files $py_files; then bad "shell -c invocation"; fi
 if grep -nE 'shell\s*=\s*True|os\.system\(|os\.popen\(' $py_files; then bad "python shell execution"; fi
 
-# 3. notify-send always terminates options with --.
-if grep -q '"notify-send"' Service.qml && ! grep -q 'args.push("--"' Service.qml; then bad "notify-send without -- terminator"; fi
+# 3. Notifications go over D-Bus from the backend: their text is never in argv.
+if grep -nE 'notify-send' $qml_files $py_files; then bad "notify-send used (text would be in process arguments)"; fi
+grep -q 'member="Notify"' backend/notifier.py || bad "backend notifier not using D-Bus Notify"
 
 # 4. Clipboard only via wl-copy -- on stdin from the bridge.
 if grep -nE 'wl-copy' $qml_files; then bad "QML calls wl-copy directly"; fi

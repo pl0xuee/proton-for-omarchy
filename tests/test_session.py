@@ -309,6 +309,37 @@ class SessionTests(unittest.TestCase):
         other._finish_session()  # began before the clear: never saved, by any backend
         self.assertEqual(ProfileStore(self.store.path).history, [])
 
+    def test_overlapping_backend_saves_nothing_after_another_turned_history_off(self):
+        other = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+        other.set_history_enabled(True)  # an older backend still believes history is on
+        other._start_session({"name": "NL#2", "country": "NL"}, None)
+        self.client.set_history_enabled(False)  # this one turns it off; deletion completes
+        self.assertFalse(self.store.history_clear_pending)
+        other._remember_recent({"target": {"targetType": "server", "serverName": "NL#2", "features": []}},
+                               {"name": "NL#2", "country": "NL"})
+        other._finish_session()
+        saved = ProfileStore(self.store.path)
+        self.assertEqual((saved.recents, saved.history), ([], []))
+        self.client.set_history_enabled(True)  # turned back on: any backend may save again
+        other._remember_recent({"target": {"targetType": "server", "serverName": "NL#3", "features": []}},
+                               {"name": "NL#3", "country": "NL"})
+        self.assertEqual(ProfileStore(self.store.path).recents[0]["target"]["serverName"], "NL#3")
+
+    def test_delayed_history_on_loses_to_a_later_off_in_another_backend(self):
+        from unittest import mock
+        self.client.set_history_enabled(False)
+        other = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+        with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
+            with self.assertRaises(ProtocolError):
+                other.set_history_enabled(True)  # "on" asked for, but not written yet
+        self.client.set_history_enabled(True)
+        self.client.set_history_enabled(False)  # turned off later, in this backend
+        other.retry_history_clear()  # the stale "on" is retried: the later "off" wins
+        self.assertIs(ProfileStore(self.store.path).history_allowed, False)
+        other._remember_recent({"target": {"targetType": "server", "serverName": "NL#2", "features": []}},
+                               {"name": "NL#2", "country": "NL"})
+        self.assertEqual(ProfileStore(self.store.path).recents, [])
+
     def test_history_off_at_startup_keeps_backups_unless_a_deletion_is_pending(self):
         backup = self.store.path + ".corrupt"
         with open(backup, "w") as fh:

@@ -317,14 +317,13 @@ Item {
 
   function notify(title, body, urgent) {
     if (!setting("showNotifications", true)) return
-    var args = ["notify-send", "-a", "Proton for Omarchy", "-i", "network-vpn"]
-    // With connection history off, nothing about where you connect is kept: transient
-    // notifications stay out of the shell's notification history.
-    if (!historyWanted) args.push("-e")
-    if (urgent) args.push("-u", "critical")
-    // notify-send bodies are markup: neutralize & on top of sanitizeText.
-    args.push("--", Model.sanitizeText(title, 80), Model.sanitizeText(body, 200).replace(/&/g, "&amp;"))
-    Quickshell.execDetached(args)
+    // Sent by the backend over D-Bus: the text (a server name, for example) never
+    // appears in process arguments. With connection history off, notifications are
+    // transient, so they stay out of the shell's notification history too.
+    request("notify", { title: Model.sanitizeText(title, 80), body: Model.sanitizeText(body, 200),
+                        urgent: !!urgent, transient: !historyWanted }, function(ok, data, error) {
+      if (!ok) console.warn("proton-for-omarchy: notification not shown:", error && error.code ? error.code : "")
+    })
   }
 
   function _notifyTransition(prev, next) {

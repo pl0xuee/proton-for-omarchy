@@ -21,6 +21,7 @@ import threading
 import time
 from typing import Any, Callable
 
+import keyring_guard
 import split_tunnel
 from protocol import ProtocolError, clean_text, connect_target, scrub_text
 from server_index import FEATURE_BITS, Record, ServerIndex, feature_tags
@@ -240,6 +241,7 @@ class ProtonClient:
         # None until the panel says (set_history, sent as soon as the backend is
         # ready): nothing is recorded before the user's choice is known.
         self.history_enabled: bool | None = None
+        self._enable_requested_ns = 0  # "history on" not yet written to the state file
         self._record_next = False  # whether the connection now coming up may be saved to history
         self._connect_task: asyncio.Task | None = None
         self._connect_started = False
@@ -279,6 +281,9 @@ class ProtonClient:
             "SplitTunnelingMode": SplitTunnelingMode, "session_exc": session_exc,
             "vpn_session_exc": vpn_session_exc,
         }
+        # Before Proton's keyring backend is created: its session must never be
+        # stored in a form that breaks a keyring without a password (keyring_guard).
+        keyring_guard.install()
         try:
             self.api = ProtonVPNAPI(ClientTypeMetadata(type="cli"))
             self.connector = await self.api.get_vpn_connector()
@@ -769,7 +774,7 @@ class ProtonClient:
         noted = self.profiles.mark_history_clear_pending()
         self.forget_current_session()
         try:
-            self.profiles.clear_history(backups=backups)
+            self.profiles.clear_history(backups=backups, disable=self.history_enabled is False)
         except ProtocolError as exc:
             message = ("Could not delete the connection history yet. It will be retried." if noted else
                        "Could not delete the connection history, nor note it for after a restart. "
@@ -783,11 +788,20 @@ class ProtonClient:
         # it succeeds (retry_history_clear), never silently dropped.
         startup = self.history_enabled is None  # the panel's first word after a (re)start
         self.history_enabled = enabled
+        # When "on" was asked for: written to the shared state file once nothing is
+        # pending, unless history was switched again after that (in any backend).
+        self._enable_requested_ns = time.time_ns() if enabled else 0
         if enabled:
             # A deletion asked for earlier still has to happen (it is not cancelled by
             # turning history back on); until it does, nothing new is recorded.
+            # It also records "on" in the shared state file once nothing is pending.
             self.retry_history_clear()
             self.emit("profiles", self.profiles.snapshot())
+            if self._enable_requested_ns and not self.profiles.history_clear_pending:
+                # The file still says off (or was never written): nothing is saved
+                # until that succeeds (retried like a deletion), the safe side; say so.
+                raise ProtocolError("history_save_failed",
+                                    "Could not turn connection history on yet. Nothing is saved until it is.")
             return
         # Turned off now: delete everything, backups too. Already off (a restart):
         # re-applied without deleting backups, which cannot hold history then
@@ -795,14 +809,26 @@ class ProtonClient:
         self._delete_history(backups=not startup or self.profiles.history_clear_pending)
 
     def retry_history_clear(self) -> None:
-        """Finish a history deletion that failed earlier; best effort, logged."""
-        if not self.profiles.history_clear_pending:
-            return
-        try:
-            self.profiles.clear_history()
-        except ProtocolError as exc:
-            log.warning("connection history still not deleted: %s", exc.message)
-        self.emit("profiles", self.profiles.snapshot())
+        """Finish a history deletion that failed earlier, then (history on) record in
+        the shared state file that history is on; best effort, logged."""
+        changed = False
+        if self.profiles.history_clear_pending:
+            changed = True
+            try:
+                self.profiles.clear_history(disable=self.history_enabled is False)
+            except ProtocolError as exc:
+                log.warning("connection history still not deleted: %s", exc.message)
+        if self._enable_requested_ns and not self.profiles.history_clear_pending:
+            changed = True
+            try:
+                # False: switched off since, by another backend. That newer choice
+                # stays in the file, and every locked write checks it.
+                self.profiles.allow_history(self._enable_requested_ns)
+                self._enable_requested_ns = 0  # settled either way
+            except ProtocolError as exc:
+                log.warning("could not record that history is on: %s", exc.message)
+        if changed:
+            self.emit("profiles", self.profiles.snapshot())
 
     # --------------------------------------------------------------- latency
 

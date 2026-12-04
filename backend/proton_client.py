@@ -1355,41 +1355,125 @@ def _unlink_quietly(path: str) -> None:
 
 
 SIDE_SUFFIX = ".tmp"
+JOURNAL_SUFFIX = ".journal"
+JOURNAL_NEW = ".new"
+RECOVERY_LOCK = "proton-for-omarchy-records.lock"
 
 
 def _side_path(path: str) -> str:
     return f"{path}.{os.getpid()}.{secrets.token_hex(8)}{SIDE_SUFFIX}"
 
 
+def _journal_path(side: str) -> str:
+    return side[:-len(SIDE_SUFFIX)] + JOURNAL_SUFFIX
+
+
+def _write_journal(journal: str, entry: dict) -> None:
+    """What a set-aside record is, noted (whole, in one step) before each step
+    that changes it, so a plugin process stopped midway can be undone at the next
+    start."""
+    new = journal + JOURNAL_NEW
+    fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry))
+    os.replace(new, journal)
+
+
+def _done_with(side: str, journal: str) -> None:
+    _unlink_quietly(side)
+    _unlink_quietly(journal)  # after the side file: a journal alone is only dropped
+
+
+def _file_identity(path: str) -> dict | None:
+    """A record file's identity: its inode, written at (ns) and bytes' hash."""
+    try:
+        inode = os.lstat(path).st_ino
+    except OSError:
+        return None
+    found = _read_record_file(path)
+    if found is None:
+        return None
+    return {"ino": inode, "mtime": found[1], "sha256": hashlib.sha256(found[0]).hexdigest()}
+
+
+def _same_file(path: str, identity) -> bool:
+    """Whether the file at `path` is exactly that one, untouched since."""
+    if not isinstance(identity, dict):
+        return False
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+    except OSError:
+        return False
+    current = _file_identity(path)
+    return current is not None and all(current[k] == identity.get(k) for k in ("ino", "mtime", "sha256"))
+
+
+def _undo_swap(side: str, path: str, staged: dict) -> None:
+    """`side` holds the record the staged one displaced: swapped back in, then
+    the file swapped out checked. Unless it is the staged record untouched, it
+    was written since (or replaced): newer, so it goes back in place."""
+    _exchange(side, path)
+    if not _same_file(side, staged):
+        _exchange(side, path)
+
+
+def _put_newer_back(side: str, path: str, displaced) -> None:
+    """`side` holds a write another client made into the staged record while it
+    was in place, newer than the displaced record now back at the path: swapped
+    in, then the file swapped out checked; unless it is exactly that displaced
+    record, it was written since, and goes back in place."""
+    _exchange(side, path)
+    if not _same_file(side, displaced):
+        _exchange(side, path)  # it had changed since: newer still, back it goes
+
+
 def _swap_in_record(path: str, data: bytes, may_replace) -> bool:
-    """Put `data` at the record's path: created there only if no record is (in
-    one step), or swapped in for the current one in one step (renameat2), then
-    checked on the very file it replaced, `may_replace(bytes, mtime)`. One that
-    is not the plugin's to replace is swapped straight back; if another client
-    wrote while the plugin's was in place, that write, the newest, is the one
-    left. A record set aside is never deleted unless it is known to be
-    replaceable or superseded: on any failure it is kept, and put back at the
-    next start (_recover_side_records). True if `data` stays."""
+    """Put `data` at the record's path, complete, in one step: moved there only
+    if no record is (renameat2 RENAME_NOREPLACE), or swapped in for the current
+    one (RENAME_EXCHANGE) and then checked on the very file it replaced,
+    `may_replace(bytes, mtime)`. One that is not the plugin's to replace is
+    swapped straight back; a write another client made into the plugin's while it
+    was in place, the newest, is the one left. Each step is journaled first
+    (the staged record's identity, the decision, the displaced record's identity)
+    so a process stopped midway is undone at the next start
+    (_recover_side_records). A record set aside is never deleted unless it is
+    known to be replaceable or superseded. True if `data` stays."""
     try:
         current = os.lstat(path)
     except FileNotFoundError:
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666)
-        except FileExistsError:
-            current = os.lstat(path)  # written meanwhile: decided like any other
-        else:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            return True
-    if not stat.S_ISREG(current.st_mode):
+        current = None
+    if current is not None and not stat.S_ISREG(current.st_mode):
         return False  # a symlink or a directory: left as it is
     side = _side_path(path)
-    fd = os.open(side, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    journal = _journal_path(side)
+    staged = {"kind": "swap", "sha256": hashlib.sha256(data).hexdigest()}
+    _write_journal(journal, staged)  # before the side file exists
     holds = "disposable"  # what `side` holds: the plugin's bytes so far
     try:
+        fd = os.open(side, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666)
         with os.fdopen(fd, "wb") as fh:
-            os.fchmod(fh.fileno(), stat.S_IMODE(current.st_mode))  # as Proton's in-place write keeps it
+            if current is not None:
+                os.fchmod(fh.fileno(), stat.S_IMODE(current.st_mode))  # as Proton's in-place write keeps it
             fh.write(data)
+            fh.flush()
+            written = os.fstat(fh.fileno())
+        staged.update(ino=written.st_ino, mtime=written.st_mtime_ns)
+        _write_journal(journal, staged)  # the staged record's identity, before it moves
+        if current is None:
+            try:
+                if _put_back(side, path):
+                    return True  # no record was there: the plugin's, complete, in one step
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                log.warning("left the connection record as it is: %s", type(exc).__name__)
+                return False
+            try:  # written meanwhile: decided like any other
+                if not stat.S_ISREG(os.lstat(path).st_mode):
+                    return False
+            except FileNotFoundError:
+                return False
         try:
             _exchange(side, path)
         except FileNotFoundError:
@@ -1404,39 +1488,45 @@ def _swap_in_record(path: str, data: bytes, may_replace) -> bool:
         except Exception:  # noqa: BLE001 - whose it is cannot be told: it stays
             replaceable = False
         if replaceable:
+            _write_journal(journal, dict(staged, committed=True))
             holds = "disposable"
             return True
+        displaced = _file_identity(side)
+        _write_journal(journal, dict(staged, displaced=displaced))
         try:
             _exchange(side, path)  # not the plugin's to replace: back it goes
         except FileNotFoundError:
             holds = "disposable"
             return False  # removed meanwhile, by the client whose it was: it stays removed
         holds = "plugin's, or newer"
-        back = _read_record_file(side)
-        if back is not None and back[0] == data:
-            holds = "disposable"
-            return False
-        _exchange(side, path)  # another client wrote while the plugin's was in place: newest
+        if not _same_file(side, staged):
+            _put_newer_back(side, path, displaced)  # written into while in place: the newest
         holds = "disposable"
         return False
     finally:
         if holds == "disposable":
-            _unlink_quietly(side)
+            _done_with(side, journal)
         else:
             log.warning("kept a connection record aside, to be put back at the next start")
 
 
 def _take_out_record(path: str, may_remove) -> bool:
     """Remove the record only if `may_remove(bytes, mtime)` accepts the very file
-    taken out (moved aside in one step). One that is not the plugin's to remove
-    goes back (renameat2 RENAME_NOREPLACE), unless another client has written a
-    newer one meanwhile. On any failure it is kept, and put back at the next
-    start. True if the record is gone."""
+    taken out (moved aside in one step, journaled first). One that is not the
+    plugin's to remove goes back (renameat2 RENAME_NOREPLACE), unless another
+    client has written a newer one meanwhile. On any failure, or a process
+    stopped midway, it is put back at the next start. True if the record is gone."""
     side = _side_path(path)
+    journal = _journal_path(side)
+    _write_journal(journal, {"kind": "take"})
     try:
         os.rename(path, side)
     except FileNotFoundError:
+        _unlink_quietly(journal)
         return True  # nothing to remove
+    except OSError:
+        _unlink_quietly(journal)
+        raise
     holds = "taken"
     try:
         taken = _read_record_file(side)
@@ -1445,6 +1535,7 @@ def _take_out_record(path: str, may_remove) -> bool:
         except Exception:  # noqa: BLE001
             removable = False
         if removable:
+            _write_journal(journal, {"kind": "take", "committed": True})
             holds = "disposable"
             return True
         try:
@@ -1460,27 +1551,95 @@ def _take_out_record(path: str, may_remove) -> bool:
             if os.path.isdir(side) and not os.path.islink(side):
                 log.warning("left a set-aside directory in place of a record: %s", os.path.basename(side))
             else:
-                _unlink_quietly(side)
-        elif holds == "taken":
+                _done_with(side, journal)
+        elif holds == "back":
+            _unlink_quietly(journal)
+        else:
             log.warning("kept a connection record aside, to be put back at the next start")
 
 
+def _plugins_own_record(found: tuple) -> bool:
+    record = _record_from_bytes(found[0], found[1])
+    return _own_bytes(found[0], _read_marker().get("empty")) \
+        or (record[0] == "valid" and bool(record[1]) and record[1] == _read_owned_id())
+
+
+def _recover_one(path: str, side: str, entry: dict) -> None:
+    """Undo what a plugin process stopped midway left, from its journal. As in
+    the step itself, a record removed meanwhile stays removed, and a newer write
+    is never replaced."""
+    if not stat.S_ISREG(os.lstat(side).st_mode):
+        return
+    if entry.get("committed") is True:
+        _unlink_quietly(side)  # decided: the plugin's to replace or remove
+        return
+    kind = entry.get("kind")
+    if kind == "take":
+        # Taken out, not yet decided: back it goes, unless it is the plugin's own
+        # (its clean-up was removing it) or a record is there now (newer).
+        found = _read_record_file(side)
+        if (found is not None and _plugins_own_record(found)) \
+                or os.path.lexists(path) or not _put_back(side, path):
+            _unlink_quietly(side)
+        return
+    if kind != "swap" or not isinstance(entry.get("sha256"), str):
+        return
+    if "ino" not in entry:
+        _unlink_quietly(side)  # stopped while staging: it holds the plugin's bytes
+        return
+    try:
+        at_path = os.lstat(path)
+    except FileNotFoundError:
+        at_path = None
+    if at_path is not None and not stat.S_ISREG(at_path.st_mode):
+        return  # something else there: left as it is
+    if os.lstat(side).st_ino == entry["ino"]:
+        # The staged record: never moved, or swapped back.
+        if not _same_file(side, entry) and at_path is not None:
+            _put_newer_back(side, path, entry.get("displaced"))  # written into while in place
+        _unlink_quietly(side)
+        return
+    # The record the staged one displaced, not yet decided.
+    if at_path is not None:
+        _undo_swap(side, path, entry)
+    _unlink_quietly(side)  # or, with nothing at the path, removed meanwhile: it stays removed
+
+
 def _recover_side_records(path: str) -> None:
-    """A record set aside by a plugin process that has gone (killed mid-write):
-    put back while no record is there, unless it is the plugin's own; dropped once
-    a newer record is there. One still in use by a live process is left."""
+    """Records set aside by a plugin process that has gone (stopped midway):
+    each undone from its journal, by one plugin process at a time. One still in
+    use by a live process, or with no journal to tell what it is, is left."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not runtime or not os.path.isdir(runtime):
+        return
+    import fcntl
+    lock = os.open(os.path.join(runtime, RECOVERY_LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # another plugin process is at it
+        _recover_side_records_locked(path)
+    finally:
+        os.close(lock)
+
+
+def _recover_side_records_locked(path: str) -> None:
     directory, name = os.path.split(path)
     try:
         entries = os.listdir(directory)
     except OSError:
         return
+    groups = set()
     for entry in entries:
-        if not (entry.startswith(name + ".") and entry.endswith(SIDE_SUFFIX)):
+        if not entry.startswith(name + "."):
             continue
-        parts = entry[len(name) + 1:-len(SIDE_SUFFIX)].split(".")
-        if len(parts) != 2 or not parts[0].isdigit():
-            continue
-        pid = int(parts[0])
+        for suffix in (SIDE_SUFFIX, JOURNAL_SUFFIX, JOURNAL_SUFFIX + JOURNAL_NEW):
+            if entry.endswith(suffix):
+                parts = entry[len(name) + 1:-len(suffix)].split(".")
+                if len(parts) == 2 and parts[0].isdigit() and len(parts[0]) <= 9 and len(parts[1]) == 16:
+                    groups.add((int(parts[0]), parts[1]))
+    for pid, token in sorted(groups):
         if pid == os.getpid():
             continue
         try:
@@ -1488,27 +1647,35 @@ def _recover_side_records(path: str) -> None:
             continue  # still running
         except ProcessLookupError:
             pass
-        except OSError:
+        except (OSError, OverflowError, ValueError):
             continue
-        side = os.path.join(directory, entry)
+        side = os.path.join(directory, f"{name}.{pid}.{token}{SIDE_SUFFIX}")
+        journal = _journal_path(side)
+        _unlink_quietly(journal + JOURNAL_NEW)  # a journal write that never finished
         try:
-            kept = os.lstat(side)
-            if not stat.S_ISREG(kept.st_mode):
-                continue
-            found = _read_record_file(side)
-            own = found is not None and (
-                _own_bytes(found[0], _read_marker().get("empty"))
-                or (lambda r: r[0] == "valid" and bool(r[1]) and r[1] == _read_owned_id())(
-                    _record_from_bytes(found[0], found[1])))
-            if own:
-                _unlink_quietly(side)
-            elif not os.path.lexists(path):
-                if not _put_back(side, path):
-                    _unlink_quietly(side)
-            elif os.lstat(path).st_mtime_ns >= kept.st_mtime_ns:
-                _unlink_quietly(side)  # a newer record is there
+            fd = os.open(journal, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    raise ValueError("not a file")
+                entry = json.loads(fh.read(4096))
+        except FileNotFoundError:
+            entry = None
+        except (OSError, ValueError):
+            log.warning("left a set-aside connection record with an unreadable journal")
+            continue
+        if not os.path.lexists(side):
+            _unlink_quietly(journal)
+            continue
+        if not isinstance(entry, dict):
+            log.warning("left a set-aside connection record with no journal")
+            continue
+        try:
+            _recover_one(path, side, entry)
         except OSError as exc:
             log.warning("could not put back a set-aside record: %s", type(exc).__name__)
+            continue
+        if not os.path.lexists(side):
+            _unlink_quietly(journal)
 
 
 def _write_owned_id(connection_id: str) -> None:

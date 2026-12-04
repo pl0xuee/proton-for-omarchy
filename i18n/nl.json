@@ -275,6 +275,8 @@
   "upgrade.seePlans": "Abonnementen bekijken",
   "settings.version": "Proton for Omarchy %1",
   "notify.startupFailed": "Proton VPN kon bij het inloggen geen verbinding maken",
+  "notify.startupLeftToOther": "Verbinden bij inloggen overgelaten aan een andere Proton VPN-client",
+  "notify.startupLeftToOtherBody": "De Kill Switch blijft aan en blokkeert verkeer tot je hier of in die client verbinding maakt",
   "home.unprotectedTitle": "Je bent niet beschermd",
   "home.unprotectedDetail": "Maak verbinding om je IP-adres en locatie te verbergen.",
   "footer.servers": "%1 servers",

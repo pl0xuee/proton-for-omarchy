@@ -275,6 +275,8 @@
   "upgrade.seePlans": "Se abonnementer",
   "settings.version": "Proton for Omarchy %1",
   "notify.startupFailed": "Proton VPN kunne ikke forbinde ved login",
+  "notify.startupLeftToOther": "Forbind ved login overlod forbindelsen til en anden Proton VPN-klient",
+  "notify.startupLeftToOtherBody": "Kill Switch forbliver slået til og blokerer trafik, indtil du forbinder her eller i den anden klient",
   "home.unprotectedTitle": "Du er ikke beskyttet",
   "home.unprotectedDetail": "Opret forbindelse for at skjule din IP-adresse og placering.",
   "footer.servers": "%1 servere",

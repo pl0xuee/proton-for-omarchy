@@ -270,6 +270,8 @@
   "upgrade.seePlans": "プランを見る",
   "settings.version": "Proton for Omarchy %1",
   "notify.startupFailed": "ログイン時に Proton VPN に接続できませんでした",
+  "notify.startupLeftToOther": "ログイン時の接続は別の Proton VPN クライアントに任せました",
+  "notify.startupLeftToOtherBody": "ここかそのクライアントで接続するまで、Kill Switch はオンのままで通信を遮断します",
   "home.unprotectedTitle": "保護されていません",
   "home.unprotectedDetail": "接続すると IP アドレスと位置情報が隠されます。",
   "footer.servers": "%1 サーバー",

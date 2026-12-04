@@ -134,6 +134,8 @@
   "notify.disconnectedBody": "Traffic is no longer protected by the VPN",
   "notify.error": "Proton VPN connection problem",
   "notify.startupFailed": "Proton VPN could not connect at login",
+  "notify.startupLeftToOther": "Connect at login left to another Proton VPN client",
+  "notify.startupLeftToOtherBody": "The kill switch stays on, blocking traffic, until you connect here or in that client",
   "profiles.namePlaceholder": "Profile name",
   "profiles.rename": "Rename (n)",
   "profiles.renameTitle": "Rename profile",

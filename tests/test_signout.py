@@ -241,6 +241,10 @@ class SignOutTests(unittest.TestCase):
         self._sys_net = getattr(proton_client, "SYS_NET", None)
         proton_client.SYS_NET = self.sys_net
         SYS_NET_FOR_TESTS[0] = self.sys_net
+        self.proc = os.path.join(self.tmp.name, "proc")  # stands in for /proc
+        os.makedirs(self.proc)
+        self._proc = getattr(proton_client, "PROC", None)
+        proton_client.PROC = self.proc
         self.settings = os.path.join(self.tmp.name, "settings.json")
         with open(self.settings, "w") as fh:
             fh.write('{"killswitch": 1}')
@@ -258,6 +262,8 @@ class SignOutTests(unittest.TestCase):
     def tearDown(self):
         if self._sys_net is not None:
             proton_client.SYS_NET = self._sys_net
+        if self._proc is not None:
+            proton_client.PROC = self._proc
         if self._runtime is None:
             os.environ.pop("XDG_RUNTIME_DIR", None)
         else:
@@ -310,6 +316,15 @@ class SignOutTests(unittest.TestCase):
         self.persistence.delete()  # Proton's own behaviour is back afterwards
         self.assertFalse(os.path.exists(self.settings))
 
+    def process(self, pid, *args):
+        os.makedirs(os.path.join(self.proc, str(pid)), exist_ok=True)
+        with open(os.path.join(self.proc, str(pid), "cmdline"), "wb") as fh:
+            fh.write(b"\0".join(a.encode() for a in args) + b"\0")
+
+    def app_starts(self):
+        """The official app starts: it can turn the shared kill switch on before its tunnel exists."""
+        self.process(4242, "/usr/bin/python3", "/usr/bin/protonvpn-app")
+
     def app_tunnel_device_up(self):
         """The official app brings up its tunnel; this process's connector never hears of it."""
         open(os.path.join(self.sys_net, "proton0"), "w").close()
@@ -357,7 +372,7 @@ class SignOutTests(unittest.TestCase):
         self.assertEqual(connected, [])  # the official tunnel was never taken over
 
     def connect_at_login_with(self, app_connects_at, cancel_at=None, after_failed=False, fail_at=None,
-                              pending_activation=None):
+                              pending_activation=None, app_starts_at=None):
         """Runs a connect at login through the connector's whole set-up; the
         official app brings its tunnel up at the given step."""
         from unittest import mock
@@ -374,6 +389,8 @@ class SignOutTests(unittest.TestCase):
             seen.append(step)
             if step == app_connects_at:
                 self.app_tunnel_device_up()
+            if step == app_starts_at:
+                self.app_starts()
             if step == cancel_at:
                 await asyncio.sleep(5)  # a slow reachability check
             if step == fail_at:
@@ -435,7 +452,7 @@ class SignOutTests(unittest.TestCase):
                     await asyncio.sleep(0)
                 task.cancel()  # the user cancels while NetworkManager is still answering
             elif cancel_at is not None:
-                while app_connects_at not in seen:
+                while (app_connects_at or app_starts_at) not in seen:
                     await asyncio.sleep(0)
                 await asyncio.sleep(0.01)
                 task.cancel()  # the user cancels, or picks a server, mid set-up
@@ -565,6 +582,79 @@ class SignOutTests(unittest.TestCase):
                                     "split tunneling cleared"])
         self.assertEqual(connector.state, 0)
         self.assertIsNone(self.client._login_guard)
+
+    def test_other_proton_clients_are_recognised_by_program_name(self):
+        self.process(os.getpid(), "/usr/bin/python3", "/usr/bin/protonvpn-app")  # this process: never counted
+        self.process(100, "/usr/bin/python3", "backend/bridge.py")
+        self.process(101, "grep", "protonvpn-app")
+        self.process(102, "vim", "/usr/bin/protonvpn")
+        self.process(103, "python", "-c", "import proton.vpn.app")
+        self.process(104, "python3", "-X", "protonvpn-app", "backend/bridge.py")
+        self.process(105, "python3", "-m", "proton.vpn.application")
+        for i, command in enumerate(("status", "info", "servers", "countries", "cities", "signin")):
+            self.process(110 + i, "/usr/bin/python", "/usr/bin/protonvpn", command)  # only reads
+        self.process(120, "/usr/bin/python", "/usr/bin/protonvpn")  # prints its help
+        self.process(121, "/usr/bin/protonvpn", "connect", "--help")
+        self.process(122, "/usr/bin/python", "/usr/bin/protonvpn", "-v", "status")
+        self.assertFalse(proton_client._other_client_running())
+        for args in (("/usr/bin/python3", "/usr/bin/protonvpn-app"), ("/usr/bin/protonvpn", "connect"),
+                     ("python3", "-m", "proton.vpn.app.gtk"), ("/usr/bin/python", "-m", "proton.vpn.cli", "connect"),
+                     ("/usr/bin/python3", "-s", "/usr/bin/protonvpn-app"),
+                     ("python3", "-X", "dev", "-I", "/usr/bin/protonvpn-app"),
+                     ("/usr/bin/python", "/usr/bin/protonvpn", "disconnect"),
+                     ("/usr/bin/python", "/usr/bin/protonvpn", "-v", "connect", "--country", "CH"),
+                     ("/usr/bin/protonvpn", "config", "set", "kill-switch", "standard")):
+            with self.subTest(args=args):
+                self.process(200, *args)
+                self.assertTrue(proton_client._other_client_running())
+
+    def test_connect_at_login_leaves_connecting_to_another_running_proton_client(self):
+        self.app_starts()
+        result, log, connector = self.connect_at_login_with(None)
+        self.assertIsInstance(result, ProtocolError)
+        self.assertEqual(result.code, "other_client")
+        self.assertEqual(log, [])  # nothing touched, the kill switch included
+        self.assertEqual(connector.disconnects, 0)
+
+    def test_standing_down_says_whether_the_kill_switch_stays_on(self):
+        log = []
+        guard = proton_client._LoginTunnelGuard(None)
+        ks = proton_client._GuardedKillSwitch(FakeKillSwitch(log), guard)
+        asyncio.run(ks.enable())
+        self.assertTrue(guard.kill_switch_on)
+        asyncio.run(ks.disable())  # turned off before another client appeared
+        self.assertFalse(guard.kill_switch_on)
+        self.app_starts()
+        self.assertEqual(proton_client._stand_down_error(guard).code, "other_client")
+        guard.kill_switch_on = True
+        self.assertEqual(proton_client._stand_down_error(guard).code, "other_client_blocking")
+        self.assertEqual(proton_client._stand_down_error().code, "other_client")
+        self.app_tunnel_device_up()  # its tunnel is up: nothing is blocked, nothing to report
+        self.assertEqual(proton_client._stand_down_error(guard).code, "already_connected")
+
+    def test_a_tear_down_leaves_a_kill_switch_another_client_may_have_turned_on(self):
+        # The app starts during Proton's reachability check and turns the shared kill
+        # switch on, but its tunnel device does not exist yet; the login connect is
+        # then cancelled, or fails, before activation.
+        for ending in ("cancelled", "failed"):
+            with self.subTest(ending=ending):
+                if ending == "cancelled":
+                    result, log, connector = self.connect_at_login_with(
+                        None, cancel_at="reachability", app_starts_at="reachability")
+                    self.assertIsInstance(result, asyncio.CancelledError)
+                else:
+                    result, log, connector = self.connect_at_login_with(
+                        None, fail_at="reachability", app_starts_at="reachability")
+                    self.assertIsInstance(result, ProtocolError)
+                    # Proton's own kill switch for this connection stays on: the user is told.
+                    self.assertEqual(result.code, "other_client_blocking")
+                self.assertFalse(os.path.exists(os.path.join(self.sys_net, "proton0")))
+                self.assertEqual([e for e in log if "kill switch" in e or "ipv6" in e], ["kill switch on"])
+                self.assertNotIn("split tunneling cleared", log)
+                self.assertNotIn("shared record removed", log)
+                self.assertEqual(connector.state, 0)
+                self.assertIsNone(self.client._login_guard)
+                os.unlink(os.path.join(self.proc, "4242", "cmdline"))
 
     @staticmethod
     def _old_record_removal(log):

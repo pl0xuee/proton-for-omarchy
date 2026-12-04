@@ -453,9 +453,17 @@ Item {
       if (ok) return false
       // The network is often not up yet right after login: retry quietly.
       var code = error ? String(error.code || "") : ""
-      // A tunnel came up meanwhile (the Proton app's, say): it is left as it is,
-      // with nothing to report (true: handled here, no error shown).
-      if (code === "already_connected") return true
+      // A tunnel came up meanwhile (the Proton app's, say), or another Proton client
+      // is running: connecting is left to it, with nothing to report (true: handled
+      // here, no error shown).
+      if (code === "already_connected" || code === "other_client") return true
+      // ... but only after Proton turned the kill switch on for this connection: it
+      // stays on (it may be that client's now), so traffic is blocked until a connect.
+      if (code === "other_client_blocking") {
+        notify(strings.t("notify.startupLeftToOther", "Connect at login left to another Proton VPN client"),
+               strings.t("notify.startupLeftToOtherBody", "The kill switch stays on, blocking traffic, until you connect here or in that client"), true)
+        return true
+      }
       // The last-used server is gone or full: protect the user on the fastest one instead.
       if (last && /^(not_found|no_server|maintenance|upgrade_required)$/.test(code) && _startupAttempts < 4) {
         _startupUseFastest = true

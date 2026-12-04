@@ -136,6 +136,91 @@ def _tunnel_device_up() -> bool:
     return os.path.lexists(os.path.join(SYS_NET, TUNNEL_DEVICE))
 
 
+# Proton's kill switch is one set of NetworkManager connections shared by every
+# Proton client, and it cannot tell who turned it on: a client that finds it on
+# leaves it as it is. The official app turns it on before its tunnel device
+# appears, so while another Proton client runs, the shared kill switch may be its.
+OTHER_CLIENT_NAMES = frozenset({"protonvpn-app", "protonvpn"})  # the official app, the CLI
+OTHER_CLIENT_MODULES = {"proton.vpn.app": "protonvpn-app", "proton.vpn.cli": "protonvpn"}
+# CLI commands that only read (a status bar polling `protonvpn status`, say): they
+# never touch the connection or the kill switch, so they are no other client.
+READ_ONLY_CLI_COMMANDS = frozenset({"status", "info", "servers", "countries", "cities", "signin"})
+PROC = "/proc"
+
+
+def _client_may_connect(name: str, rest: list[str]) -> bool:
+    if name != "protonvpn":
+        return True  # the app: running is enough, it may connect at any moment
+    if "--help" in rest or "-h" in rest:
+        return False
+    command = next((a for a in rest if not a.startswith("-")), None)
+    return command is not None and command not in READ_ONLY_CLI_COMMANDS
+
+
+def _is_other_client(args: list[str]) -> bool:
+    if not args:
+        return False
+    first = os.path.basename(args[0])
+    if first in OTHER_CLIENT_NAMES:
+        return _client_may_connect(first, args[1:])
+    if not first.startswith("python"):
+        return False
+    for i in range(1, len(args)):  # the interpreter's own options come first
+        arg = args[i]
+        if arg == "-m":  # python -m proton.vpn.app.gtk
+            module = args[i + 1] if i + 1 < len(args) else ""
+            for prefix, name in OTHER_CLIENT_MODULES.items():
+                if module == prefix or module.startswith(prefix + "."):
+                    return _client_may_connect(name, args[i + 2:])
+            return False
+        if arg == "-c":
+            return False
+        if arg.startswith("-") or (i > 1 and args[i - 1] in ("-W", "-X")):
+            continue  # an option, or the value of -W / -X
+        name = os.path.basename(arg)  # python -s /usr/bin/protonvpn-app
+        return name in OTHER_CLIENT_NAMES and _client_may_connect(name, args[i + 1:])
+    return False
+
+
+def _other_client_running() -> bool:
+    """Whether another Proton VPN client (the official app, or a CLI command that
+    can connect or disconnect) is running. Each process's program, module or CLI
+    command is compared in memory; nothing is logged or kept."""
+    me = str(os.getpid())
+    try:
+        entries = os.listdir(PROC)
+    except OSError:
+        return False
+    for name in entries:
+        if not name.isdigit() or name == me:
+            continue
+        try:
+            with open(os.path.join(PROC, name, "cmdline"), "rb") as fh:
+                raw = fh.read(4096)
+        except OSError:
+            continue
+        args = [a.decode("utf-8", "replace") for a in raw.split(b"\0")[:8] if a]
+        if _is_other_client(args):
+            return True
+    return False
+
+
+def _another_client_active() -> bool:
+    return _tunnel_device_up() or _other_client_running()
+
+
+def _stand_down_error(guard: "_LoginTunnelGuard | None" = None) -> ProtocolError:
+    if _tunnel_device_up():
+        return ProtocolError("already_connected", "A VPN connection is already up")
+    if guard is not None and guard.kill_switch_on:
+        # Proton turned the kill switch on for this connection before the other
+        # client appeared. It may be that client's by now too, so it stays on:
+        # traffic is blocked, which the user is told about.
+        return ProtocolError("other_client_blocking",
+                             "Another Proton VPN client is running; the kill switch stays on")
+    return ProtocolError("other_client", "Another Proton VPN client is running")
+
+
 def _refused_activation(message: str):
     """An already-failed NetworkManager activation, the kind Proton's backend
     handles by removing the profile it just added and reporting the failure."""
@@ -153,15 +238,18 @@ def _refused_activation(message: str):
 
 class _LoginTunnelGuard:
     """Keeps a connect at login from taking over a tunnel another client (the
-    official app) brings up while the connection is being set up.
+    official app) brings up while the connection is being set up, or undoing
+    what another Proton client that starts meanwhile has set up.
 
     Proton's connector sets the connection up asynchronously: it reads the
     settings, turns on the kill switch for the new server, checks the server is
     reachable and adds the NetworkManager profile, and only then activates it on
-    proton0. The guard checks for proton0 at the last steps that would touch
-    another client's tunnel: just before the kill switch is turned on and in the
-    same step that would ask NetworkManager to activate the connection. Once it
-    has seen another tunnel, activation is refused (Proton then removes the
+    proton0. The guard checks for proton0, and for another running Proton client
+    (which can turn the shared kill switch on before its tunnel appears), at every
+    step that would touch what another client set up: the kill switch, split
+    tunneling, the shared connection record, and the step that would ask
+    NetworkManager to activate the connection. Once it has seen another client,
+    activation is refused (Proton then removes the
     profile it added) and the kill switch, split tunneling and Proton's shared
     connection record are left as that client set them while the plugin's own
     connector returns to disconnected. The guard stays in place until the
@@ -174,21 +262,22 @@ class _LoginTunnelGuard:
         self.started = False   # the connector reported Connecting for this connect
         self.settled = False   # ... and then Disconnected: Proton's tear-down is over
         self.in_connect = True  # the connect that installed it has not returned yet
+        self.kill_switch_on = False  # Proton turned the kill switch on for this connection
         self._activation = None  # NetworkManager's answer to this connection's activation
         self._answer_deadline: float | None = None
         self._context = getattr(states_module, "StateContext", None)
         self._undo: list[Callable[[], None]] = []
 
     def check(self) -> bool:
-        """True once another client's tunnel was seen before this connection's
-        own activation (after it, proton0 is the plugin's own tunnel). Every
+        """True once another client (its tunnel, or the client running) was seen
+        before this connection's own activation (after it, proton0 is the plugin's own tunnel). Every
         step that would touch what another client set up asks again: a tunnel
         can come up between two steps, a cancelled set-up's tear-down included."""
         if self.tripped or self._settle_activation():
             return self.tripped
         if self._activation is not None:
             return False  # NetworkManager is still answering: proton0 may be this connection's
-        if _tunnel_device_up():
+        if _another_client_active():
             self.tripped = True
         return self.tripped
 
@@ -343,12 +432,16 @@ class _GuardedKillSwitch:
     async def enable(self, *args, **kwargs):
         if await self._guard.stand_down():
             return None
-        return await self._inner.enable(*args, **kwargs)
+        result = await self._inner.enable(*args, **kwargs)
+        self._guard.kill_switch_on = True
+        return result
 
     async def disable(self, *args, **kwargs):
         if await self._guard.stand_down():
             return None
-        return await self._inner.disable(*args, **kwargs)
+        result = await self._inner.disable(*args, **kwargs)
+        self._guard.kill_switch_on = False
+        return result
 
     async def enable_ipv6_leak_protection(self, *args, **kwargs):
         if await self._guard.stand_down():
@@ -1331,8 +1424,8 @@ class ProtonClient:
             self._require_no_tunnel()  # and once more after fetching the certificate
         # Connect at login: the connector's own set-up (settings, kill switch,
         # reachability, the NetworkManager profile) still takes a moment, so the
-        # guard checks proton0 again at the steps that would touch another
-        # client's tunnel, the activation last of all.
+        # guard checks again, for proton0 and for another running Proton client, at
+        # the steps that would touch what another client set up, the activation last.
         self._release_login_guard()
         guard = _LoginTunnelGuard(self.mods.get("states")) if wait_for_network else None
         if guard is not None:
@@ -1366,7 +1459,7 @@ class ProtonClient:
             self.pending_target = None
             await self._safe_disconnect()
             if guard is not None and await guard.stand_down():
-                raise ProtocolError("already_connected", "A VPN connection is already up") from exc
+                raise _stand_down_error(guard) from exc
             raise ProtocolError("timeout", "Connecting took too long and was cancelled") from exc
         except asyncio.CancelledError:
             self.pending_target = None
@@ -1380,7 +1473,7 @@ class ProtonClient:
             self.pending_target = None
             await self._safe_disconnect()
             if guard is not None and await guard.stand_down():
-                raise ProtocolError("already_connected", "A VPN connection is already up") from exc
+                raise _stand_down_error(guard) from exc
             raise ProtocolError("connect_failed", _error_text(exc)) from exc
         finally:
             if not waiter.done():
@@ -1390,7 +1483,7 @@ class ProtonClient:
             # refused, and the connector goes back to disconnected.
             self.pending_target = None
             await self._safe_disconnect()
-            raise ProtocolError("already_connected", "A VPN connection is already up")
+            raise _stand_down_error(guard)
         if int(state.type) == 0:
             self.pending_target = None
             raise ProtocolError("connect_failed", "The connection closed before it finished")
@@ -1408,6 +1501,10 @@ class ProtonClient:
         Proton's tunnel device, which a new connection would take over."""
         if self.connector.is_connection_active or _tunnel_device_up():
             raise ProtocolError("already_connected", "A VPN connection is already up")
+        if _other_client_running():
+            # It may be connecting, with the shared kill switch on before its tunnel
+            # appears; connecting to it is left to that client.
+            raise _stand_down_error()
 
     def _remember_recent(self, pending: dict, server: dict | None) -> None:
         if not self.history_recording():

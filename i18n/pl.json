@@ -285,6 +285,8 @@
   "upgrade.seePlans": "Zobacz plany",
   "settings.version": "Proton for Omarchy %1",
   "notify.startupFailed": "Proton VPN nie mógł połączyć się przy logowaniu",
+  "notify.startupLeftToOther": "Łączenie przy logowaniu pozostawiono innemu klientowi Proton VPN",
+  "notify.startupLeftToOtherBody": "Kill Switch pozostaje włączony i blokuje ruch, dopóki nie połączysz się tutaj lub w tym kliencie",
   "home.unprotectedTitle": "Nie jesteś chroniony",
   "home.unprotectedDetail": "Połącz się, aby ukryć adres IP i lokalizację.",
   "footer.servers": "Serwery: %1",

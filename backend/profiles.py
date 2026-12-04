@@ -176,8 +176,10 @@ class ProfileStore:
         self.dismissed_update = ""
         self.history: list[dict] = []
         # History was turned off but deleting it has not succeeded yet (lock, read
-        # or write failure): shown in the panel and retried until it does.
+        # or write failure): shown in the panel and retried until it does. Kept on
+        # disk as a marker file next to the state, so a restart never forgets it.
         self.history_clear_pending = False
+        self.pending_path = path + ".history-clear-pending"
         # True while the state file exists but could not be read: writing then
         # would replace the user's saved favorites and history with empty lists.
         self.unreadable = False
@@ -223,6 +225,8 @@ class ProfileStore:
 
     def load(self, set_aside: bool = True, _attempt: int = 0) -> None:
         """Read the state file. Callers hold the lock whenever `set_aside` is True."""
+        if os.path.lexists(self.pending_path):
+            self.history_clear_pending = True  # asked for before this process started
         self.unreadable = False
         self.on_disk = False
         seen = None
@@ -543,6 +547,30 @@ class ProfileStore:
             self.history = previous
             raise
 
+    def mark_history_clear_pending(self) -> None:
+        """Record that saved history must be deleted, before trying to delete it, so
+        the request outlives a failed attempt and a restart. Best effort on disk:
+        if even the marker cannot be written, memory still keeps it pending."""
+        self.history_clear_pending = True
+        try:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            fd = os.open(self.pending_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            os.close(fd)
+            _fsync_dir(os.path.dirname(self.path))
+        except OSError:
+            pass
+
+    def _history_clear_done(self) -> None:
+        """Drop the pending marker; only then is the deletion reported as done."""
+        try:
+            os.unlink(self.pending_path)
+            _fsync_dir(os.path.dirname(self.path))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ProtocolError("save_failed", "Could not finish deleting the history") from exc
+        self.history_clear_pending = False
+
     @_mutation(before_load=lambda store: store._remove_backups())
     def clear_history(self) -> None:
         # Runs on a fresh, confirmed read (see _mutation), so entries another bridge
@@ -557,7 +585,7 @@ class ProfileStore:
         self._remove_stale_temp_files()
         if not self.on_disk:
             self.history = []
-            self.history_clear_pending = False
+            self._history_clear_done()
             return
         previous = self.history
         self.history = []
@@ -566,7 +594,7 @@ class ProfileStore:
         except ProtocolError:
             self.history = previous
             raise
-        self.history_clear_pending = False
+        self._history_clear_done()
 
     def find(self, profile_id: str) -> dict | None:
         for item in self.favorites + self.recents:

@@ -95,26 +95,27 @@ def _session_marker_path() -> str:
     return os.path.join(runtime, SESSION_MARKER) if runtime and os.path.isdir(runtime) else ""
 
 
-def _read_session_marker(server: str) -> int:
-    """Start time (ms) of the connection to `server` recorded this login session, or 0."""
+def _read_session_marker(server: str) -> tuple[int, bool]:
+    """(start time in ms, may be saved to history) of the connection to `server`
+    recorded this login session; (0, False) when there is none."""
     path = _session_marker_path()
     if not path or not server:
-        return 0
+        return 0, False
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             data = json.loads(fh.read(4096))
     except (OSError, ValueError):
-        return 0
+        return 0, False
     if not isinstance(data, dict) or data.get("server") != server:
-        return 0
+        return 0, False
     since = data.get("sinceMs")
     if type(since) is not int or not 0 < since <= _now_ms():
-        return 0
-    return since
+        return 0, False
+    return since, data.get("record") is True
 
 
-def _write_session_marker(server: str, since_ms: int) -> None:
+def _write_session_marker(server: str, since_ms: int, record: bool = False) -> None:
     path = _session_marker_path()
     if not path:
         return
@@ -125,7 +126,7 @@ def _write_session_marker(server: str, since_ms: int) -> None:
         tmp = f"{path}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"server": server, "sinceMs": since_ms}))
+            fh.write(json.dumps({"server": server, "sinceMs": since_ms, "record": bool(record)}))
         os.replace(tmp, path)
     except OSError:
         pass
@@ -216,6 +217,7 @@ class ProtonClient:
         self._session: dict | None = None  # the connection being timed for history
         self._session_task: asyncio.Task | None = None
         self.history_enabled = True
+        self._record_next = False  # whether the connection now coming up may be saved to history
         self._connect_task: asyncio.Task | None = None
         self._connect_started = False
         self._fido2_task: asyncio.Task | None = None
@@ -504,9 +506,13 @@ class ProtonClient:
                 # After a backend or shell restart, keep the real start time of a
                 # connection that was already up instead of restarting the clock.
                 name_now = (data["server"] or {}).get("name", "")
-                since = _read_session_marker(name_now) if initial and not self.pending_target else 0
+                restoring = initial and not self.pending_target
+                since, was_recordable = _read_session_marker(name_now) if restoring else (0, False)
                 self.connected_since_ms = since or _now_ms()
-                _write_session_marker(name_now, self.connected_since_ms)
+                # A connection already up before this backend started keeps the history
+                # opt-out it had; when that is unknown, it is never saved.
+                self._record_next = self.history_enabled and (was_recordable if restoring else True)
+                _write_session_marker(name_now, self.connected_since_ms, self._record_next)
                 self.requires_reconnect.clear()
                 data["requiresReconnectFlags"] = []
                 iface = detect_interface()
@@ -520,8 +526,11 @@ class ProtonClient:
             name = (data["server"] or {}).get("name", "")
             if self._session and self._session["server"] != name:
                 self._finish_session()
+                # A new server within this backend's own lifetime: a fresh connection.
+                self._record_next = self.history_enabled
+                _write_session_marker(name, self.connected_since_ms, self._record_next)
             if self._session is None and name:
-                self._start_session(data["server"], current)
+                self._start_session(data["server"], current, self._record_next)
             data["connectedSinceMs"] = self.connected_since_ms
             data["iface"] = self.meter.iface or ""
             # details.device_ip is the user's own public IP, so it is never surfaced.
@@ -658,12 +667,12 @@ class ProtonClient:
         label, detail = self._target_label(target, server)
         return {"target": target, "label": label, "detail": detail}
 
-    def _start_session(self, server: dict, current: dict | None) -> None:
+    def _start_session(self, server: dict, current: dict | None, record: bool | None = None) -> None:
         self._session = {"server": server.get("name", ""), "country": server.get("country", ""),
                          "label": (current or {}).get("label") or server.get("name", ""),
                          "start": (self.connected_since_ms // 1000) or int(time.time()), "rx": 0, "tx": 0,
                          # Only a connection made entirely with history on is ever saved.
-                         "record": self.history_enabled}
+                         "record": self.history_enabled and (record is None or record)}
         if self._session_task is None or self._session_task.done():
             try:
                 self._session_task = asyncio.get_running_loop().create_task(self._session_loop())
@@ -721,9 +730,12 @@ class ProtonClient:
             self.retry_history_clear()
             self.emit("profiles", self.profiles.snapshot())
             return
-        self.profiles.history_clear_pending = True
+        self.profiles.mark_history_clear_pending()
+        self._record_next = False
         if self._session:
             self._session["record"] = False  # the connection that is up now is never saved
+            # ...not even after a backend restart picks it up again (session marker).
+            _write_session_marker(self._session["server"], self.connected_since_ms, False)
         try:
             self.profiles.clear_history()
         except ProtocolError as exc:

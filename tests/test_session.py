@@ -138,19 +138,89 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(self.store.history_clear_pending)
         self.assertEqual([h["server"] for h in ProfileStore(self.store.path).history], ["CH#3"])
 
+    def _feed(self, client, kind, initial=False):
+        from types import SimpleNamespace as NS
+        conn = NS(server_name="CH#1", server_ip="", protocol="wireguard", ui_protocol="WireGuard")
+        state = NS(type=kind, context=NS(connection=conn if kind == 2 else None, event=None))
+
+        async def feed():  # state events arrive on the backend's event loop
+            client._record_state(state, initial=initial)
+        asyncio.run(feed())
+
+    def test_restart_keeps_the_history_opt_out_of_a_live_connection(self):
+        import proton_client
+        old = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = self.tmp.name
+        try:
+            # Connected with history off; the user turns it back on later.
+            self.client.set_history_enabled(False)
+            self._feed(self.client, 2)
+            # The backend restarts (history on by default) and finds the tunnel up.
+            restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+            self._feed(restarted, 2, initial=True)
+            self._feed(restarted, 0)  # disconnect
+            self.assertEqual(ProfileStore(self.store.path).history, [])
+            # Opted out while connected (history on at the start), then a restart.
+            self.client.set_history_enabled(True)
+            self._feed(self.client, 0)
+            self._feed(self.client, 2)
+            self.client.set_history_enabled(False)
+            self.client.set_history_enabled(True)
+            restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+            self._feed(restarted, 2, initial=True)
+            self._feed(restarted, 0)
+            self.assertEqual(ProfileStore(self.store.path).history, [])
+            # Unknown provenance (no marker): never saved. A new connection with history on is.
+            self.assertFalse(os.path.exists(os.path.join(self.tmp.name, proton_client.SESSION_MARKER)))
+            restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+            self._feed(restarted, 2, initial=True)
+            self._feed(restarted, 0)
+            self.assertEqual(ProfileStore(self.store.path).history, [])
+            self._feed(restarted, 2)
+            self._feed(restarted, 0)
+            self.assertEqual([h["server"] for h in ProfileStore(self.store.path).history], ["CH#1"])
+        finally:
+            if old is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = old
+
+    def test_pending_deletion_survives_a_restart(self):
+        from unittest import mock
+        self.client._start_session({"name": "CH#12", "country": "CH"}, None)
+        self.client._finish_session()
+        with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
+            with self.assertRaises(ProtocolError):
+                self.client.set_history_enabled(False)
+            self.client.set_history_enabled(True)  # re-enabled, then the backend restarts
+            restarted = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+            self.assertTrue(restarted.profiles.snapshot()["historyClearPending"])  # warning still shown
+            restarted._start_session({"name": "CH#13", "country": "CH"}, None)
+            restarted._finish_session()  # nothing new recorded while it is outstanding
+        asyncio.run(restarted.snapshot())  # the next panel open retries and succeeds
+        self.assertFalse(restarted.profiles.history_clear_pending)
+        self.assertFalse(os.path.exists(self.store.pending_path))
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+        self.assertFalse(ProfileStore(self.store.path).history_clear_pending)
+
     def test_session_marker_round_trip(self):
         import proton_client
         old = os.environ.get("XDG_RUNTIME_DIR")
         os.environ["XDG_RUNTIME_DIR"] = self.tmp.name
         try:
-            proton_client._write_session_marker("CH#12", 1_700_000_000_000)
+            proton_client._write_session_marker("CH#12", 1_700_000_000_000, True)
             path = os.path.join(self.tmp.name, proton_client.SESSION_MARKER)
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
-            self.assertEqual(proton_client._read_session_marker("CH#12"), 1_700_000_000_000)
-            self.assertEqual(proton_client._read_session_marker("SE#1"), 0)  # another server
+            self.assertEqual(proton_client._read_session_marker("CH#12"), (1_700_000_000_000, True))
+            self.assertEqual(proton_client._read_session_marker("SE#1"), (0, False))  # another server
+            proton_client._write_session_marker("CH#12", 1_700_000_000_000, False)
+            self.assertEqual(proton_client._read_session_marker("CH#12"), (1_700_000_000_000, False))
+            with open(path, "w") as fh:
+                fh.write('{"server": "CH#12", "sinceMs": 1700000000000}')  # written by an older release
+            self.assertEqual(proton_client._read_session_marker("CH#12"), (1_700_000_000_000, False))
             with open(path, "w") as fh:
                 fh.write("[1, 2]")
-            self.assertEqual(proton_client._read_session_marker("CH#12"), 0)
+            self.assertEqual(proton_client._read_session_marker("CH#12"), (0, False))
             proton_client._write_session_marker("", 0)
             self.assertFalse(os.path.exists(path))
         finally:

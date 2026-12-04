@@ -189,6 +189,7 @@ class ProfileStore:
         # When history was last cleared (s). Saved in the file, so any backend that
         # still holds a connection begun before then never saves it afterwards.
         self.history_cleared_at = 0
+        self.history_cleared_ms = 0  # the same, in ms (0: written by an older version)
         # Whether history may be kept, as last set by any backend (None: never set,
         # an older file). Saved in the file and checked on every locked write, so a
         # backend with a stale "on" can never save a connection after another one
@@ -303,6 +304,9 @@ class ProfileStore:
         self.dismissed_update = dismissed if isinstance(dismissed, str) and _VERSION_RE.fullmatch(dismissed) else ""
         self.history = self._sanitize_history(raw.get("history"))
         self.history_cleared_at = _safe_ts(raw.get("historyClearedAt"))
+        cleared_ms = raw.get("historyClearedAtMs")
+        self.history_cleared_ms = (cleared_ms if type(cleared_ms) is int and 0 <= cleared_ms < 2**53
+                                   and cleared_ms // 1000 == self.history_cleared_at else 0)
         allowed = raw.get("historyEnabled")
         self.history_allowed = allowed if isinstance(allowed, bool) else None
         changed = raw.get("historyChangedNs")
@@ -451,6 +455,7 @@ class ProfileStore:
         payload = json.dumps({"version": STATE_VERSION, "favorites": self.favorites,
                               "recents": self.recents, "dismissedUpdate": self.dismissed_update,
                               "history": self.history, "historyClearedAt": self.history_cleared_at,
+                              "historyClearedAtMs": self.history_cleared_ms,
                               "historyEnabled": self.history_allowed,
                               "historyChangedNs": self.history_changed_ns},
                              indent=1, ensure_ascii=False)
@@ -565,7 +570,7 @@ class ProfileStore:
         entry = self._history_entry(session)
         if entry is None:
             return
-        if self.history_allowed is False or self.history_clear_pending or entry["start"] < self.history_cleared_at:
+        if self.history_allowed is False or self.history_clear_pending or self._began_before_clear(session, entry):
             return  # history is off, a deletion is outstanding, or this began before the last clear
         if any(h["server"] == entry["server"] and h["start"] == entry["start"] for h in self.history):
             return  # another bridge (overlapping during a reload) already saved this session
@@ -576,6 +581,14 @@ class ProfileStore:
         except ProtocolError:
             self.history = previous
             raise
+
+    def _began_before_clear(self, session: dict, entry: dict) -> bool:
+        start_ms = session.get("startMs")
+        if self.history_cleared_ms and type(start_ms) is int and start_ms > 0:
+            return start_ms < self.history_cleared_ms
+        # Whole seconds only (a clear by an older version): a connection that began in
+        # the same second as the clear may have begun before it, so it is not saved.
+        return entry["start"] <= self.history_cleared_at
 
     def refresh_pending(self) -> None:
         """Pick up a deletion another backend noted on disk (its marker files)."""
@@ -590,8 +603,10 @@ class ProfileStore:
             if not path:
                 continue
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
                 with os.fdopen(fd, "rb") as fh:
+                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        continue  # a FIFO or device there must not hang the backend
                     words = fh.read(64).split()
             except OSError:
                 continue
@@ -669,10 +684,11 @@ class ProfileStore:
         self._remove_stale_temp_files()
         # Recents (where and when you last connected) are connection history too.
         # Always written (even with no file yet): the clear time must be on disk.
-        previous = (self.history, self.recents, self.history_cleared_at,
+        previous = (self.history, self.recents, self.history_cleared_at, self.history_cleared_ms,
                     self.history_allowed, self.history_changed_ns)
         self.history, self.recents = [], []
-        self.history_cleared_at = int(time.time())
+        self.history_cleared_ms = time.time_ns() // 1_000_000
+        self.history_cleared_at = self.history_cleared_ms // 1000
         off_ns = max(off_ns, self.pending_off_ns)
         if off_ns and off_ns >= self.history_changed_ns:
             self.history_allowed = False
@@ -680,10 +696,18 @@ class ProfileStore:
         try:
             self.save()
         except ProtocolError:
-            (self.history, self.recents, self.history_cleared_at,
+            (self.history, self.recents, self.history_cleared_at, self.history_cleared_ms,
              self.history_allowed, self.history_changed_ns) = previous
             raise
         self._history_clear_done()
+
+    def history_stamp(self) -> int:
+        """When a history on/off choice made now happened, for ordering it against
+        choices made in other backends: the clock, but always after every choice
+        already on disk, so a clock that was ahead earlier (or went back) can never
+        put a newer choice behind an older one."""
+        self.load(set_aside=False)  # best effort; memory keeps the last good read
+        return max(time.time_ns(), self.history_changed_ns + 1, self.pending_off_ns + 1)
 
     @_mutation
     def allow_history(self, requested_ns: int) -> bool:

@@ -17,6 +17,7 @@ import ipaddress
 import json
 import logging
 import os
+import stat
 import threading
 import time
 from typing import Any, Callable
@@ -89,6 +90,27 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _keep_shared_settings(api):
+    """While Proton's logout runs, keep its settings file: Proton deletes it on
+    sign-out, but the Proton app uses the same file, and the plugin's sign-out
+    only ends the plugin's own session. Only the in-memory copy is dropped.
+    Returns the undo. Without that hook (another library version), Proton's
+    own behaviour applies."""
+    persistence = getattr(api, "_settings_persistence", None)
+    if persistence is None or not callable(getattr(persistence, "delete", None)) \
+            or not hasattr(persistence, "_settings"):
+        return lambda: None
+
+    def forget_in_memory():
+        persistence._settings = None
+
+    persistence.delete = forget_in_memory
+
+    def undo():
+        persistence.__dict__.pop("delete", None)
+    return undo
+
+
 SESSION_MARKER = "proton-for-omarchy-session.json"
 
 
@@ -104,8 +126,10 @@ def _read_session_marker(server: str) -> tuple[int, bool]:
     if not path or not server:
         return 0, False
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return 0, False  # a FIFO or device there must not hang the backend
             data = json.loads(fh.read(4096))
     except (OSError, ValueError):
         return 0, False
@@ -127,11 +151,11 @@ def _write_session_marker(server: str, since_ms: int, record: bool = False) -> b
     say an earlier `record` value."""
     path = _session_marker_path()
     if not path:
-        return
+        return True  # no runtime folder: there is no marker to update
     try:
         if not server:
             os.unlink(path)
-            return
+            return True
         tmp = f"{path}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -243,6 +267,7 @@ class ProtonClient:
         self.history_enabled: bool | None = None
         self._enable_requested_ns = 0  # "history on" not yet written to the state file
         self._off_requested_ns = 0  # when "history off" was asked for (ns)
+        self._enable_refused = False  # an "on" another backend's later "off" overruled
         self._record_next = False  # whether the connection now coming up may be saved to history
         self._connect_task: asyncio.Task | None = None
         self._connect_started = False
@@ -703,6 +728,7 @@ class ProtonClient:
         self._session = {"server": server.get("name", ""), "country": server.get("country", ""),
                          "label": (current or {}).get("label") or server.get("name", ""),
                          "start": (self.connected_since_ms // 1000) or int(time.time()), "rx": 0, "tx": 0,
+                         "startMs": self.connected_since_ms or _now_ms(),  # checked against the clear time
                          # Only a connection made entirely with history on is ever saved.
                          "record": (self.history_enabled is True) if record is None
                                    else (bool(record) and self.history_enabled is not False)}
@@ -792,14 +818,19 @@ class ProtonClient:
         self.history_enabled = enabled
         # When "on" was asked for: written to the shared state file once nothing is
         # pending, unless history was switched again after that (in any backend).
-        self._enable_requested_ns = time.time_ns() if enabled else 0
-        self._off_requested_ns = 0 if enabled else time.time_ns()
+        stamp = self.profiles.history_stamp()
+        self._enable_requested_ns = stamp if enabled else 0
+        self._off_requested_ns = 0 if enabled else stamp
+        self._enable_refused = False
         if enabled:
             # A deletion asked for earlier still has to happen (it is not cancelled by
             # turning history back on); until it does, nothing new is recorded.
             # It also records "on" in the shared state file once nothing is pending.
             self.retry_history_clear()
             self.emit("profiles", self.profiles.snapshot())
+            if self._enable_refused:
+                raise ProtocolError("history_save_failed",
+                                    "Connection history was turned off again elsewhere, so it stays off.")
             if self._enable_requested_ns and not self.profiles.history_clear_pending:
                 # The file still says off (or was never written): nothing is saved
                 # until that succeeds (retried like a deletion), the safe side; say so.
@@ -828,7 +859,9 @@ class ProtonClient:
             try:
                 # False: switched off since, by another backend. That newer choice
                 # stays in the file, and every locked write checks it.
-                self.profiles.allow_history(self._enable_requested_ns)
+                if not self.profiles.allow_history(self._enable_requested_ns):
+                    self._enable_refused = True
+                    log.warning("history stays off: it was turned off again elsewhere")
                 self._enable_requested_ns = 0  # settled either way
             except ProtocolError as exc:
                 log.warning("could not record that history is on: %s", exc.message)
@@ -1464,12 +1497,15 @@ class ProtonClient:
         self._require_login()
         if self.connector.is_connection_active:
             await self.disconnect()
+        kept = _keep_shared_settings(self.api)
         try:
             await asyncio.wait_for(self.api.logout(), API_STEP_TIMEOUT)
         except asyncio.TimeoutError as exc:
             raise ProtocolError("logout_failed", "Signing out timed out; check your connection") from exc
         except Exception as exc:  # noqa: BLE001
             raise ProtocolError("logout_failed", _error_text(exc)) from exc
+        finally:
+            kept()
         self.refresher_enabled = False
         self.index.rebuild([], 0)
         self._settings_cache = None

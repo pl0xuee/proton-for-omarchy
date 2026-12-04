@@ -45,12 +45,29 @@ class KeyringGuardTests(unittest.TestCase):
         self.assertNotIn("\n", stored)
         self.assertEqual(self.safe.get_password("Proton", "session"), text)
 
-    def test_shared_session_is_copied_and_left_as_it_is(self):
-        original = json.dumps(SESSION)
+    def test_the_proton_apps_session_is_never_taken(self):
+        # Two clients on one session rotate each other's refresh token out: the
+        # plugin signs in on its own instead.
+        original = json.dumps(dict(SESSION, UID="app-uid"))
         self.inner.set_password("Proton", "session", original)  # written by Proton's own app
-        self.assertEqual(json.loads(self.safe.get_password("Proton", "session")), SESSION)
+        self.assertIsNone(self.safe.get_password("Proton", "session"))
         self.assertEqual(self.inner.items[("Proton", "session")], original)
-        self.assertTrue(self.inner.items[(OWN, "session")].startswith(PREFIX))
+        self.assertNotIn((OWN, "session"), self.inner.items)
+
+    def test_a_copy_of_the_apps_session_taken_by_1_1_12_is_dropped(self):
+        shared = json.dumps(dict(SESSION, UID="app-uid", RefreshToken="app"))
+        self.inner.set_password("Proton", "session", shared)
+        self.inner.set_password(OWN, "session", keyring_guard.encode(
+            json.dumps(dict(SESSION, UID="app-uid", RefreshToken="rotated"))))
+        self.assertIsNone(self.safe.get_password("Proton", "session"))
+        self.assertNotIn((OWN, "session"), self.inner.items)
+        self.assertEqual(self.inner.items[("Proton", "session")], shared)  # the app keeps it
+
+    def test_the_plugins_own_session_is_kept_next_to_the_apps(self):
+        self.inner.set_password("Proton", "session", json.dumps(dict(SESSION, UID="app-uid")))
+        mine = json.dumps(dict(SESSION, UID="plugin-uid"))
+        self.safe.set_password("Proton", "session", mine)
+        self.assertEqual(self.safe.get_password("Proton", "session"), mine)
 
     def test_entry_written_by_1_1_11_is_moved_out_of_the_shared_namespace(self):
         self.inner.set_password("Proton", "session", keyring_guard.encode(json.dumps(SESSION)))
@@ -64,15 +81,22 @@ class KeyringGuardTests(unittest.TestCase):
         self.assertEqual(self.inner.items[("Proton", "session")], "")
         self.assertNotIn((OWN, "session"), self.inner.items)
 
-    def test_signing_out_leaves_the_shared_session_and_does_not_copy_it_back(self):
-        shared = json.dumps(SESSION)
+    def test_signing_out_deletes_only_the_plugins_entry(self):
+        shared = json.dumps(dict(SESSION, UID="app-uid"))
         self.inner.set_password("Proton", "session", shared)
-        self.safe.get_password("Proton", "session")
+        self.safe.set_password("Proton", "session", json.dumps(dict(SESSION, UID="plugin-uid")))
         self.safe.delete_password("Proton", "session")  # Proton's logout
+        self.assertNotIn((OWN, "session"), self.inner.items)  # nothing left behind
         self.assertIsNone(self.safe.get_password("Proton", "session"))
         self.assertEqual(self.inner.items[("Proton", "session")], shared)
         self.safe.set_password("Proton", "session", json.dumps({"new": 1}))  # signing in again
         self.assertEqual(json.loads(self.safe.get_password("Proton", "session")), {"new": 1})
+
+    def test_a_sign_out_tombstone_from_1_1_12_is_cleaned_up(self):
+        self.inner.set_password("Proton", "session", json.dumps(dict(SESSION, UID="app-uid")))
+        self.inner.set_password(OWN, "session", keyring_guard.TOMBSTONE)
+        self.assertIsNone(self.safe.get_password("Proton", "session"))
+        self.assertNotIn((OWN, "session"), self.inner.items)
 
     def test_other_services_pass_through(self):
         self.safe.set_password("other-app", "x", "a\\nb")

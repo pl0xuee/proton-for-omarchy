@@ -295,6 +295,7 @@ class SessionTests(unittest.TestCase):
         other.set_history_enabled(True)
         other._start_session({"name": "NL#2", "country": "NL"}, None)
         other._session["start"] = int(_time.time()) - 60  # began a minute ago
+        other._session["startMs"] = other._session["start"] * 1000
         with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
             with self.assertRaises(ProtocolError):
                 self.client.set_history_enabled(False)  # deletion pending (marker on disk)
@@ -304,6 +305,7 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(self.store.history_clear_pending)
         other._start_session({"name": "CH#1", "country": "CH"}, None)
         other._session["start"] = int(_time.time()) - 60
+        other._session["startMs"] = other._session["start"] * 1000
         self.client.clear_history()  # "Clear history" in this backend
         other.profiles.history_clear_pending = False
         other._finish_session()  # began before the clear: never saved, by any backend
@@ -324,6 +326,64 @@ class SessionTests(unittest.TestCase):
         other._remember_recent({"target": {"targetType": "server", "serverName": "NL#3", "features": []}},
                                {"name": "NL#3", "country": "NL"})
         self.assertEqual(ProfileStore(self.store.path).recents[0]["target"]["serverName"], "NL#3")
+
+    def test_history_choices_keep_their_order_when_the_clock_was_ahead(self):
+        import time as _time
+        from unittest import mock
+        real = _time.time_ns()
+        other = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+        with mock.patch("time.time_ns", return_value=real + 3600 * 10**9):
+            other.set_history_enabled(True)  # saved while the clock was an hour ahead
+        self.client.set_history_enabled(False)  # later, with the clock corrected
+        self.assertIs(ProfileStore(self.store.path).history_allowed, False)
+        other._remember_recent({"target": {"targetType": "server", "serverName": "NL#2", "features": []}},
+                               {"name": "NL#2", "country": "NL"})
+        self.assertEqual(ProfileStore(self.store.path).recents, [])
+        with mock.patch("time.time_ns", return_value=real + 7200 * 10**9):
+            other.set_history_enabled(False)  # "off" while the clock was ahead again
+        self.client.set_history_enabled(True)  # a later "on" still counts
+        self.assertIs(ProfileStore(self.store.path).history_allowed, True)
+
+    def test_an_on_overruled_by_a_later_off_elsewhere_is_reported(self):
+        from unittest import mock
+        real = ProfileStore.allow_history
+        def overruled(store, requested_ns):
+            ProfileStore(self.store.path).clear_history(off_ns=requested_ns + 1)  # another backend, just after
+            return real(store, requested_ns)
+        self.client.set_history_enabled(False)
+        with mock.patch.object(ProfileStore, "allow_history", overruled):
+            with self.assertRaises(ProtocolError) as caught:
+                self.client.set_history_enabled(True)
+        self.assertEqual(caught.exception.code, "history_save_failed")
+        self.assertIs(ProfileStore(self.store.path).history_allowed, False)
+
+    def test_connection_begun_in_the_same_second_before_a_clear_is_not_saved(self):
+        import time as _time
+        from unittest import mock
+        other = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+        other.set_history_enabled(True)
+        now_ms = _time.time_ns() // 1_000_000
+        other.connected_since_ms = now_ms - 1  # began a millisecond before the clear
+        other._start_session({"name": "NL#2", "country": "NL"}, None)
+        with mock.patch("time.time_ns", return_value=now_ms * 1_000_000):
+            self.client.clear_history()
+        other.profiles.history_clear_pending = False
+        other._finish_session()
+        self.assertEqual(ProfileStore(self.store.path).history, [])
+
+    def test_a_fifo_at_a_marker_path_does_not_hang_the_backend(self):
+        import proton_client
+        for name in (proton_client.SESSION_MARKER, os.path.basename(self.store.pending_path)):
+            folder = self.tmp.name if name == proton_client.SESSION_MARKER else os.path.dirname(self.store.pending_path)
+            os.mkfifo(os.path.join(folder, name))
+        self.assertEqual(proton_client._read_session_marker("CH#1"), (0, False))
+        self.assertEqual(self.store._read_pending_off(), 0)
+
+    def test_no_runtime_folder_is_not_reported_as_a_failed_marker_update(self):
+        import proton_client
+        os.environ.pop("XDG_RUNTIME_DIR")
+        self.assertTrue(proton_client._write_session_marker("CH#1", 1, False))
+        self.assertTrue(proton_client._write_session_marker("", 0))
 
     def test_delayed_history_on_loses_to_a_later_off_in_another_backend(self):
         from unittest import mock

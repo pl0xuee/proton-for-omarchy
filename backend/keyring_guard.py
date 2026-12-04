@@ -10,18 +10,23 @@ restarts every app loses its secrets. Proton's own reader works around the
 read side only.
 
 The guard wraps the keyring object Proton's Linux backend uses, inside this
-process only, and gives the plugin its own namespace: Proton's entries are
-kept under the service ``proton-for-omarchy`` as ``PREFIX + base64(json)``,
-which holds no backslash or line break. Entries under the shared ``Proton``
-service, which unmodified Proton clients read and write, are never changed:
+process only, and gives the plugin its own namespace and its own session:
+Proton's entries are kept under the service ``proton-for-omarchy`` as
+``PREFIX + base64(json)``, which holds no backslash or line break. Entries
+under the shared ``Proton`` service, which unmodified Proton clients read and
+write, are never read for a session and never changed:
 
-- When the plugin has no entry of its own, a readable shared one is copied in
-  (once), and the shared one is left exactly as it is.
-- Signing out (Proton deleting an entry) leaves a tombstone in the plugin's
-  namespace, so the shared session is not copied back in afterwards.
-- The one exception: an entry under ``Proton`` already in the plugin's base64
-  form was written by plugin version 1.1.11. No unmodified client can read it,
-  so it is moved into the plugin's namespace.
+- The plugin signs in on its own, so it gets its own Proton session and token
+  chain. Refreshing or ending it never signs the Proton app out, and the other
+  way round. (Two clients holding one session would each rotate its refresh
+  token, and whichever refreshed second would be signed out.)
+- Signing out deletes only the plugin's own entries.
+- Two leftovers of earlier plugin versions are dealt with: an entry under
+  ``Proton`` already in the plugin's base64 form was written by 1.1.11 and no
+  unmodified client can read it, so it is moved into the plugin's namespace;
+  a copy of the Proton app's session that 1.1.12 took (same session ``UID`` as
+  the shared entry) is dropped from the plugin's namespace, leaving the app's
+  session alone, and the plugin asks to sign in again.
 """
 from __future__ import annotations
 
@@ -52,14 +57,18 @@ def decode(stored: str) -> str | None:
         return None
 
 
-def _shared_json(stored: str) -> str | None:
-    """The JSON text of a shared entry, repaired like Proton repairs it."""
-    for text in (stored, stored.replace("\n", "\\n")):
+def _session_uid(text: str | None) -> str | None:
+    """The Proton session UID in an entry's JSON (repaired like Proton repairs a
+    mangled one), or None when it holds no session."""
+    if not isinstance(text, str):
+        return None
+    for candidate in (text, text.replace("\n", "\\n")):
         try:
-            json.loads(text)
-            return text
+            data = json.loads(candidate)
         except ValueError:
             continue
+        uid = data.get("UID") if isinstance(data, dict) else None
+        return uid if isinstance(uid, str) and uid else None
     return None
 
 
@@ -74,27 +83,29 @@ class SafeBackend:
         if service != SHARED:
             return self._inner.get_password(service, username)
         own = self._inner.get_password(OWN, username)
-        if isinstance(own, str):
-            if own == TOMBSTONE:
-                return None
-            text = decode(own)
-            if text is not None:
+        if own == TOMBSTONE:  # 1.1.12 marked a sign-out this way: now just gone
+            self._forget(username)
+            own = None
+        text = decode(own) if isinstance(own, str) else None
+        if text is not None:
+            uid = _session_uid(text)
+            if uid is None or uid != _session_uid(self._inner.get_password(SHARED, username)):
                 return text
+            # The Proton app's own session, copied in by 1.1.12: two clients on one
+            # session sign each other out. The app keeps it; the plugin signs in anew.
+            self._forget(username)
+            return None
         shared = self._inner.get_password(SHARED, username)
-        if not isinstance(shared, str):
-            return shared
-        text = decode(shared)
-        written_by_1_1_11 = text is not None
+        text = decode(shared) if isinstance(shared, str) else None
         if text is None:
-            text = _shared_json(shared)
-        if text is None:
-            return None  # unreadable: left alone for whichever client wrote it
+            return None  # another client's entry: never read, never changed
+        # Written under the shared service by 1.1.11, in a form only the plugin can
+        # read: it is the plugin's own, so it moves into the plugin's namespace.
         try:
             self._inner.set_password(OWN, username, encode(text))
-            if written_by_1_1_11:
-                self._inner.delete_password(SHARED, username)
+            self._inner.delete_password(SHARED, username)
         except Exception as exc:  # noqa: BLE001 - reading must still work
-            log.warning("could not copy a Proton keyring entry: %s", type(exc).__name__)
+            log.warning("could not move a keyring entry: %s", type(exc).__name__)
         return text
 
     def set_password(self, service, username, password):
@@ -103,11 +114,14 @@ class SafeBackend:
         return self._inner.set_password(service, username, password)
 
     def delete_password(self, service, username):
-        if service != SHARED:
-            return self._inner.delete_password(service, username)
-        # A tombstone, not a deletion: the shared session must not be copied
-        # back in after signing out of the plugin.
-        return self._inner.set_password(OWN, username, TOMBSTONE)
+        # Signing out removes the plugin's own entry only.
+        return self._inner.delete_password(OWN if service == SHARED else service, username)
+
+    def _forget(self, username):
+        try:
+            self._inner.delete_password(OWN, username)
+        except Exception as exc:  # noqa: BLE001 - already gone, or the keyring refused
+            log.warning("could not remove a keyring entry: %s", type(exc).__name__)
 
     def __getattr__(self, name):
         return getattr(self._inner, name)

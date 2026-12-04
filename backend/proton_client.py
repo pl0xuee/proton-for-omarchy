@@ -90,25 +90,87 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def _keep_shared_settings(api):
-    """While Proton's logout runs, keep its settings file: Proton deletes it on
-    sign-out, but the Proton app uses the same file, and the plugin's sign-out
-    only ends the plugin's own session. Only the in-memory copy is dropped.
-    Returns the undo. Without that hook (another library version), Proton's
-    own behaviour applies."""
+def _logout_this_session_only(api):
+    """While Proton's logout runs, keep what the Proton app shares with the
+    plugin: Proton's logout deletes the settings file and disconnects the
+    current tunnel, but the app uses the same settings file, and the tunnel may
+    be one the app started (the plugin disconnects its own tunnel itself before
+    this). The plugin's sign-out only ends the plugin's own session. Returns
+    the undo. Hooks the library does not have (another version) are left
+    alone, and Proton's own behaviour applies for them."""
+    undo = []
     persistence = getattr(api, "_settings_persistence", None)
-    if persistence is None or not callable(getattr(persistence, "delete", None)) \
-            or not hasattr(persistence, "_settings"):
-        return lambda: None
+    if persistence is not None and callable(getattr(persistence, "delete", None)) \
+            and hasattr(persistence, "_settings"):
+        def forget_in_memory():
+            persistence._settings = None  # the cached copy only; the file stays
+        persistence.delete = forget_in_memory
+        undo.append(lambda: persistence.__dict__.pop("delete", None))
+    if callable(getattr(api, "get_vpn_connector", None)):
+        class _LeaveTunnel:
+            async def disconnect(self):
+                return None
 
-    def forget_in_memory():
-        persistence._settings = None
+        async def connector_for_logout():
+            return _LeaveTunnel()
+        api.get_vpn_connector = connector_for_logout
+        undo.append(lambda: api.__dict__.pop("get_vpn_connector", None))
 
-    persistence.delete = forget_in_memory
+    def restore():
+        for step in undo:
+            step()
+    return restore
 
-    def undo():
-        persistence.__dict__.pop("delete", None)
-    return undo
+
+OWNED_MARKER = "proton-for-omarchy-owned.json"
+
+
+def _owned_marker_path() -> str:
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    return os.path.join(runtime, OWNED_MARKER) if runtime and os.path.isdir(runtime) else ""
+
+
+def _connection_id(connection) -> str:
+    """NetworkManager's id of a Proton connection (a random UUID), or ""."""
+    value = getattr(connection, "_unique_id", None)
+    return value if isinstance(value, str) and 0 < len(value) <= 64 else ""
+
+
+def _read_owned_id() -> str:
+    """The id of the last connection this plugin started in this login session."""
+    path = _owned_marker_path()
+    if not path:
+        return ""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return ""
+            data = json.loads(fh.read(512))
+    except (OSError, ValueError):
+        return ""
+    value = data.get("id") if isinstance(data, dict) else None
+    return value if isinstance(value, str) and 0 < len(value) <= 64 else ""
+
+
+def _write_owned_id(connection_id: str) -> None:
+    """Note (best effort) that the plugin started this connection; "" forgets it."""
+    path = _owned_marker_path()
+    if not path:
+        return
+    try:
+        if not connection_id:
+            os.unlink(path)
+            return
+        tmp = f"{path}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"id": connection_id}))
+        os.replace(tmp, path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning("could not note the plugin's own connection: %s", type(exc).__name__)
 
 
 SESSION_MARKER = "proton-for-omarchy-session.json"
@@ -982,7 +1044,11 @@ class ProtonClient:
             self._rebuild_index(self.api.server_list)
         logical, resolved = self._resolve(target, exclude)
         if wait_for_network:
+            # Connect at login: never replace a tunnel that is already up (the Proton
+            # app's, say), whether it was there first or came up during the wait.
+            self._require_no_tunnel()
             await self._wait_for_network(logical.name)
+            self._require_no_tunnel()
         refresher = self.api.refresher
 
         async def prepare():
@@ -1027,7 +1093,12 @@ class ProtonClient:
             data = self.last_state
             raise ProtocolError(data.get("errorCode") or "connect_failed",
                                 data.get("errorMessage") or "The VPN connection failed")
+        _write_owned_id(_connection_id(self.connector.current_connection))
         return {"server": logical.name}
+
+    def _require_no_tunnel(self) -> None:
+        if self.connector.is_connection_active:
+            raise ProtocolError("already_connected", "A VPN connection is already up")
 
     def _remember_recent(self, pending: dict, server: dict | None) -> None:
         if not self.history_recording():
@@ -1493,11 +1564,20 @@ class ProtonClient:
         await self._after_login()
         self.emit("snapshot", await self.snapshot())
 
+    def _owns_current_connection(self) -> bool:
+        """Whether the tunnel that is up was started by this plugin (this login
+        session). Proton's connector also picks up a tunnel the official app
+        started, from the connection record they share."""
+        current = _connection_id(self.connector.current_connection) if self.connector else ""
+        return bool(current) and current == _read_owned_id()
+
     async def logout(self) -> dict:
         self._require_login()
-        if self.connector.is_connection_active:
+        # Only the plugin's own tunnel goes down with its sign-out; one the Proton
+        # app started stays up (and can still be disconnected from the panel).
+        if self.connector.is_connection_active and self._owns_current_connection():
             await self.disconnect()
-        kept = _keep_shared_settings(self.api)
+        kept = _logout_this_session_only(self.api)
         try:
             await asyncio.wait_for(self.api.logout(), API_STEP_TIMEOUT)
         except asyncio.TimeoutError as exc:
@@ -1506,6 +1586,7 @@ class ProtonClient:
             raise ProtocolError("logout_failed", _error_text(exc)) from exc
         finally:
             kept()
+        _write_owned_id("")
         self.refresher_enabled = False
         self.index.rebuild([], 0)
         self._settings_cache = None

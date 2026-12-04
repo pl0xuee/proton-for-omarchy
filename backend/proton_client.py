@@ -242,6 +242,7 @@ class ProtonClient:
         # ready): nothing is recorded before the user's choice is known.
         self.history_enabled: bool | None = None
         self._enable_requested_ns = 0  # "history on" not yet written to the state file
+        self._off_requested_ns = 0  # when "history off" was asked for (ns)
         self._record_next = False  # whether the connection now coming up may be saved to history
         self._connect_task: asyncio.Task | None = None
         self._connect_started = False
@@ -771,10 +772,11 @@ class ProtonClient:
         self._delete_history()
 
     def _delete_history(self, backups: bool = True) -> None:
-        noted = self.profiles.mark_history_clear_pending()
+        off_ns = self._off_requested_ns if self.history_enabled is False else 0
+        noted = self.profiles.mark_history_clear_pending(off_ns)
         self.forget_current_session()
         try:
-            self.profiles.clear_history(backups=backups, disable=self.history_enabled is False)
+            self.profiles.clear_history(backups=backups, off_ns=off_ns)
         except ProtocolError as exc:
             message = ("Could not delete the connection history yet. It will be retried." if noted else
                        "Could not delete the connection history, nor note it for after a restart. "
@@ -791,6 +793,7 @@ class ProtonClient:
         # When "on" was asked for: written to the shared state file once nothing is
         # pending, unless history was switched again after that (in any backend).
         self._enable_requested_ns = time.time_ns() if enabled else 0
+        self._off_requested_ns = 0 if enabled else time.time_ns()
         if enabled:
             # A deletion asked for earlier still has to happen (it is not cancelled by
             # turning history back on); until it does, nothing new is recorded.
@@ -812,10 +815,12 @@ class ProtonClient:
         """Finish a history deletion that failed earlier, then (history on) record in
         the shared state file that history is on; best effort, logged."""
         changed = False
+        self.profiles.refresh_pending()  # another backend's failed deletion counts too
         if self.profiles.history_clear_pending:
             changed = True
             try:
-                self.profiles.clear_history(disable=self.history_enabled is False)
+                self.profiles.clear_history(
+                    off_ns=self._off_requested_ns if self.history_enabled is False else 0)
             except ProtocolError as exc:
                 log.warning("connection history still not deleted: %s", exc.message)
         if self._enable_requested_ns and not self.profiles.history_clear_pending:

@@ -195,6 +195,8 @@ class ProfileStore:
         # turned history off and finished deleting it.
         self.history_allowed: bool | None = None
         self.history_changed_ns = 0  # when it was last set (ns); a later change wins
+        # A pending deletion that came with turning history off: when that was (ns).
+        self.pending_off_ns = 0
         # True while the state file exists but could not be read: writing then
         # would replace the user's saved favorites and history with empty lists.
         self.unreadable = False
@@ -242,6 +244,11 @@ class ProfileStore:
         """Read the state file. Callers hold the lock whenever `set_aside` is True."""
         if os.path.lexists(self.pending_path) or (self.pending_fallback and os.path.lexists(self.pending_fallback)):
             self.history_clear_pending = True  # asked for before this process (or by another one)
+            # Whether that deletion came with turning history off (and when): any
+            # backend that finishes it records "off" too.
+            self.pending_off_ns = max(self.pending_off_ns, self._read_pending_off())
+        else:
+            self.pending_off_ns = 0  # no marker: nothing pending carries an "off" any more
         self.unreadable = False
         self.on_disk = False
         seen = None
@@ -570,16 +577,50 @@ class ProfileStore:
             self.history = previous
             raise
 
-    def mark_history_clear_pending(self) -> bool:
+    def refresh_pending(self) -> None:
+        """Pick up a deletion another backend noted on disk (its marker files)."""
+        if os.path.lexists(self.pending_path) or (self.pending_fallback and os.path.lexists(self.pending_fallback)):
+            self.history_clear_pending = True
+            self.pending_off_ns = max(self.pending_off_ns, self._read_pending_off())
+
+    def _read_pending_off(self) -> int:
+        """The latest "history off" time noted in the pending markers (0: none)."""
+        latest = 0
+        for path in (self.pending_path, self.pending_fallback):
+            if not path:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                with os.fdopen(fd, "rb") as fh:
+                    words = fh.read(64).split()
+            except OSError:
+                continue
+            if len(words) == 2 and words[0] == b"off" and words[1].isdigit() and len(words[1]) < 20:
+                latest = max(latest, int(words[1]))
+        return latest
+
+    def _write_marker(self, path: str, off_ns: int) -> None:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            if off_ns:
+                fh.truncate(0)
+                fh.write(b"off %d\n" % off_ns)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    def mark_history_clear_pending(self, off_ns: int = 0) -> bool:
         """Record that saved history must be deleted, before trying to delete it, so
-        the request outlives a failed attempt and a restart. Tries the config folder,
-        then the runtime folder. False when neither could be written: then only this
-        process remembers it, and the caller says so."""
+        the request outlives a failed attempt and a restart. `off_ns`: history was
+        turned off then, which the marker keeps too, so whichever backend finishes
+        the deletion also records "off" (unless history was turned on after that).
+        Tries the config folder, then the runtime folder. False when neither could
+        be written: then only this process remembers it, and the caller says so."""
         self.history_clear_pending = True
+        off_ns = max(off_ns, self.pending_off_ns, self._read_pending_off() if off_ns else 0)
+        self.pending_off_ns = off_ns
         try:
             os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
-            fd = os.open(self.pending_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            os.close(fd)
+            self._write_marker(self.pending_path, off_ns)
             _fsync_dir(os.path.dirname(self.path))
             return True
         except OSError:
@@ -587,8 +628,7 @@ class ProfileStore:
         if not self.pending_fallback:
             return False
         try:
-            fd = os.open(self.pending_fallback, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            os.close(fd)
+            self._write_marker(self.pending_fallback, off_ns)
             return True
         except OSError:
             return False
@@ -606,13 +646,16 @@ class ProfileStore:
                 raise ProtocolError("save_failed", "Could not finish deleting the history") from exc
         _fsync_dir(os.path.dirname(self.path))
         self.history_clear_pending = False
+        self.pending_off_ns = 0
 
     @_mutation(before_load=lambda store, backups=True, **_: store._remove_backups() if backups else None)
-    def clear_history(self, backups: bool = True, disable: bool = False) -> None:
+    def clear_history(self, backups: bool = True, off_ns: int = 0) -> None:
         """Delete saved history and recents. `backups=False` leaves `.corrupt` backups
         alone; only for re-applying "history is off" at startup, when they cannot
         hold history this backend was asked to delete (no deletion is pending).
-        `disable` also records, in the same write, that history is off."""
+        `off_ns` (history turned off then) also records, in the same write, that
+        history is off, as does a pending deletion that came with turning it off,
+        whichever backend asked for it; a later "on" (in the file) wins."""
         # Runs on a fresh, confirmed read (see _mutation), so entries another bridge
         # saved are cleared too. Done without writing only when there is no state
         # file at all; otherwise the file is rewritten without history, which also
@@ -630,9 +673,10 @@ class ProfileStore:
                     self.history_allowed, self.history_changed_ns)
         self.history, self.recents = [], []
         self.history_cleared_at = int(time.time())
-        if disable:
+        off_ns = max(off_ns, self.pending_off_ns)
+        if off_ns and off_ns >= self.history_changed_ns:
             self.history_allowed = False
-            self.history_changed_ns = time.time_ns()
+            self.history_changed_ns = off_ns
         try:
             self.save()
         except ProtocolError:

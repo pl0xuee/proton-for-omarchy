@@ -340,6 +340,31 @@ class SessionTests(unittest.TestCase):
                                {"name": "NL#2", "country": "NL"})
         self.assertEqual(ProfileStore(self.store.path).recents, [])
 
+    def test_failed_turn_off_is_finished_as_off_by_another_backend(self):
+        from unittest import mock
+        other = ProtonClient(lambda t, d: None, ProfileStore(self.store.path))
+        other.set_history_enabled(True)
+        with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
+            with self.assertRaises(ProtocolError):
+                self.client.set_history_enabled(False)  # deletion pending, marker says "off"
+        other.retry_history_clear()  # the other backend (history on) finishes the deletion
+        saved = ProfileStore(self.store.path)
+        self.assertFalse(saved.history_clear_pending)
+        self.assertIs(saved.history_allowed, False)  # recorded as off, not left on
+        other._remember_recent({"target": {"targetType": "server", "serverName": "NL#2", "features": []}},
+                               {"name": "NL#2", "country": "NL"})
+        self.assertEqual(ProfileStore(self.store.path).recents, [])
+
+    def test_turning_history_on_after_a_failed_off_wins(self):
+        from unittest import mock
+        with mock.patch.object(ProfileStore, "_acquire_lock", side_effect=OSError("locked")):
+            with self.assertRaises(ProtocolError):
+                self.client.set_history_enabled(False)
+        self.client.set_history_enabled(True)  # turned back on later: deletion runs, then "on"
+        saved = ProfileStore(self.store.path)
+        self.assertFalse(saved.history_clear_pending)
+        self.assertIs(saved.history_allowed, True)
+
     def test_history_off_at_startup_keeps_backups_unless_a_deletion_is_pending(self):
         backup = self.store.path + ".corrupt"
         with open(backup, "w") as fh:

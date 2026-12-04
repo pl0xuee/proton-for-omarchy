@@ -1567,6 +1567,8 @@ def _put_newer_back(side: str, path: str, displaced, newer, reader: int | None =
         # Removed since (it stays removed) or written since (newer still): the
         # newer record is superseded. Only its access changed: both stay.
         return _gone(path) or (_written_since(path, displaced, reader) is True and _superseded_at(path))
+    if not _complete_record(side):
+        return False  # not yet whole (or unreadable): never put over a complete record
     _exchange(side, path)
     return _newer_put_in(side, path, displaced, newer, reader, staged)
 
@@ -1594,8 +1596,10 @@ def _newer_now(side: str, path: str, journal: str, entry: dict, displaced, newer
     opened before the record was moved aside leaves the journaled identity
     behind. The same inode, read again, is that client's later write (journaled
     first), while the path still holds the displaced record untouched (nothing
-    else there to be newer or older than it); anything else stays as journaled."""
-    if _same_file(side, newer) is not False or _same_file(path, displaced) is not True:
+    else there to be newer or older than it), or written at after it (a whole
+    record written there then supersedes it); anything else stays as journaled,
+    aside until the path is written again."""
+    if _same_file(side, newer) is not False:
         return newer
     try:
         st = os.lstat(side)
@@ -1603,6 +1607,14 @@ def _newer_now(side: str, path: str, journal: str, entry: dict, displaced, newer
         return newer
     if not stat.S_ISREG(st.st_mode) or st.st_ino != newer.get("ino"):
         return newer
+    in_place = _same_file(path, displaced)
+    if in_place is not True:
+        try:
+            later = in_place is False and os.lstat(path).st_mtime_ns >= st.st_mtime_ns
+        except OSError:
+            later = False
+        if not later:
+            return newer
     current = _file_identity(side)
     if current is None:
         return newer
@@ -1827,6 +1839,7 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
             log.warning("left the connection record as it is: %s", type(exc).__name__)
             return False  # no swapping in one step here (the filesystem, the C library)
         holds = "replaced"
+        before = _file_identity(side)  # what is decided on: bytes, time written, access
         old = _read_record_file(side)
         try:
             # Only over a record whose access (owner, group, ACL, attributes, mode)
@@ -1837,10 +1850,23 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
                 and bool(may_replace(old[0], old[1]))
         except Exception:  # noqa: BLE001 - whose it is cannot be told: it stays
             replaceable = False
+        # The decision is bound to the file as it was read just ahead of it:
+        # journaled with it, the file goes only while it is still exactly that.
+        decided = before if replaceable else None
+        if decided is None:
+            replaceable = False  # it cannot be told what was decided on
         if replaceable:
-            _write_journal(journal, dict(staged, committed=True))
-            holds = "disposable"
-            return True
+            entry = dict(staged, committed=True, decided=decided)
+            _write_journal(journal, entry)
+            if _same_file(side, decided) is True:
+                holds = "disposable"
+                return True
+            # Written there since (through a file a client opened before): whose
+            # it is now is checked again, as at the next start.
+            _recover_one(path, side, entry)
+            if not os.path.lexists(side):
+                holds = "disposable"
+            return _same_file(path, staged) is True
         displaced = _identity_or_inode(side)
         _write_journal(journal, dict(staged, displaced=displaced))
         # What is at the path now: the plugin's record untouched goes; anything
@@ -1919,15 +1945,27 @@ def _take_out_record_once(path: str, may_remove) -> bool:
             except FileExistsError:
                 pass
             return False  # put there meanwhile, no record: back it goes (or stays aside)
+        before = _file_identity(side)  # what is decided on: bytes, time written, access
         taken = _read_record_file(side)
         try:
             removable = taken is not None and bool(may_remove(taken[0], taken[1]))
         except Exception:  # noqa: BLE001
             removable = False
+        decided = before if removable else None  # bound to it, as for a write
+        if decided is None:
+            removable = False  # it cannot be told what was decided on
         if removable:
-            _write_journal(journal, {"kind": "take", "committed": True})
-            holds = "disposable"
-            return True
+            entry = {"kind": "take", "committed": True, "decided": decided}
+            _write_journal(journal, entry)
+            if _same_file(side, decided) is True:
+                holds = "disposable"
+                return True
+            # Written there since (through a file a client opened before): whose
+            # it is now is checked again, as at the next start.
+            _recover_one(path, side, entry)
+            if not os.path.lexists(side):
+                holds = "disposable"
+            return not os.path.lexists(path)
         try:
             if _put_back(side, path):
                 holds = "back"
@@ -1965,10 +2003,44 @@ def _recover_one(path: str, side: str, entry: dict) -> None:
     is never replaced."""
     if not stat.S_ISREG(os.lstat(side).st_mode):
         return
-    if entry.get("committed") is True:
-        _unlink_quietly(side)  # decided: the plugin's to replace or remove
-        return
     kind = entry.get("kind")
+    journal = _journal_path(side)
+    if entry.get("committed") is True:
+        decided = entry.get("decided")
+        if decided is None:
+            _unlink_quietly(side)  # decided (a journal from before decisions were bound)
+            return
+        same = _same_file(side, decided)
+        if same is True:
+            _unlink_quietly(side)  # decided: the plugin's to replace or remove, still just that
+            return
+        if same is None:
+            log.warning("kept a connection record aside that cannot be told apart")
+            return
+        # Written there after the decision (through a file a client opened before
+        # it was moved): whose it is now is checked again before it goes.
+        found = _read_record_file(side)
+        if found is None:
+            log.warning("kept a connection record aside that cannot be read")
+            return
+        if _plugins_own_record(found):
+            _unlink_quietly(side)
+            return
+        if kind == "take":
+            entry = {"kind": "take"}  # undecided again: back it goes, unless superseded
+        else:
+            # Another client's record, written after the plugin's went in. Until it
+            # is whole it stays aside (a record written at the path since, whole,
+            # or a removal, supersedes it); then it is undecided again, as a
+            # record the plugin's displaced: put back as any other.
+            if not _complete_record(side):
+                if _gone(path) or (_written_since(path, entry) is True and _complete_record(path)):
+                    _unlink_quietly(side)
+                else:
+                    log.warning("kept a connection record aside, written after the plugin's went in")
+                return
+            entry = {k: v for k, v in entry.items() if k not in ("committed", "decided", "displaced", "newer")}
+        _write_journal(journal, entry)
     if kind == "take":
         # Taken out, not yet decided: back it goes, unless it is the plugin's own
         # (its clean-up was removing it) or a record is there now (newer).
@@ -1995,7 +2067,6 @@ def _recover_one(path: str, side: str, entry: dict) -> None:
     if "ino" not in entry:
         _unlink_quietly(side)  # stopped while staging: it holds the plugin's bytes
         return
-    journal = _journal_path(side)
     try:
         at_path = os.lstat(path)
     except FileNotFoundError:

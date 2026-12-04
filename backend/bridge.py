@@ -57,10 +57,7 @@ class Bridge:
             self.profiles = ProfileStore()
         except Exception:  # noqa: BLE001 - a bad state file must never stop the bridge
             log.warning("state file unreadable; starting with empty favorites")
-            self.profiles = ProfileStore.__new__(ProfileStore)
-            self.profiles.path, self.profiles.favorites, self.profiles.recents = default_state_path(), [], []
-            self.profiles.dismissed_update, self.profiles.history = "", []
-            self.profiles.unreadable = True  # never write over a file we could not read
+            self.profiles = ProfileStore.unavailable(default_state_path())  # never writes
         from proton_client import ProtonClient  # noqa: PLC0415 - imports only stdlib + local modules
         self.client = ProtonClient(self.emit, self.profiles)
         self.tasks: set[asyncio.Task] = set()

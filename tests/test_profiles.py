@@ -67,8 +67,10 @@ class ProfileStoreTests(unittest.TestCase):
         self.assertTrue(store.unreadable)
         # Still unreadable: automatic writes are skipped, user writes fail, the file is untouched.
         with mock.patch("builtins.open", side_effect=PermissionError("denied")):
-            store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
-            store.add_recent("Germany", {"targetType": "country", "country": "DE"})
+            with self.assertRaises(ProtocolError):  # refused; the bridge logs and skips it
+                store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+            with self.assertRaises(ProtocolError):  # refused; the bridge logs and skips it
+                store.add_recent("Germany", {"targetType": "country", "country": "DE"})
             with self.assertRaises(ProtocolError):
                 store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
         with real_open(self.path) as fh:
@@ -87,7 +89,8 @@ class ProfileStoreTests(unittest.TestCase):
         with mock.patch("os.rename", side_effect=PermissionError("denied")):
             store = ProfileStore(self.path)
             self.assertTrue(store.unreadable)
-            store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+            with self.assertRaises(ProtocolError):  # refused; the bridge logs and skips it
+                store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
             with self.assertRaises(ProtocolError):
                 store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
         with open(self.path) as fh:
@@ -125,7 +128,8 @@ class ProfileStoreTests(unittest.TestCase):
             json.dump(newer, fh)
         store = ProfileStore(self.path)
         self.assertEqual(len(store.favorites), 1)  # still shown
-        store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
+        with self.assertRaises(ProtocolError):  # refused; the bridge logs and skips it
+            store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
         with self.assertRaises(ProtocolError):
             store.toggle_favorite("Germany", {"targetType": "country", "country": "DE"})
         with open(self.path) as fh:
@@ -192,6 +196,21 @@ class ProfileStoreTests(unittest.TestCase):
             store.add_history({"server": "DE#2", "start": 1700001000, "end": 1700001100})
         with open(self.path) as fh:
             self.assertEqual(fh.read(), before)
+
+    def test_unreadable_file_refuses_changes_instead_of_reporting_not_found(self):
+        from unittest import mock
+        store = ProfileStore(self.path)
+        entry = store.save_profile({"name": "Home", "target": {"targetType": "country", "country": "CH"}})
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            with self.assertRaises(ProtocolError) as ctx:
+                store.delete_profile(entry["id"])  # not a silent "not found"
+            self.assertEqual(ctx.exception.code, "state_unreadable")
+        self.assertEqual(len(ProfileStore(self.path).favorites), 1)
+
+    def test_unavailable_store_is_safe(self):
+        store = ProfileStore.unavailable(self.path)
+        self.assertEqual(store.snapshot()["historyClearPending"], False)
+        self.assertEqual(store.snapshot()["favorites"], [])
 
     def test_invalid_entries_dropped(self):
         os.makedirs(os.path.dirname(self.path))

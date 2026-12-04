@@ -96,9 +96,13 @@ def _identity(info: os.stat_result) -> tuple:
 
 
 def _mutation(fn):
-    """Run a change under the file lock, starting from what is on disk now. A
-    failed read is retried here too, so a write never starts from the empty lists
-    that stood in for an unreadable file. Without the lock nothing is changed."""
+    """Run a change under the file lock, starting from what is on disk now.
+
+    A change only runs on state that was actually read: without the lock, or when
+    the file exists but could not be read (or is from a newer release, or is a
+    rejected file that could not be moved aside), it fails and nothing is changed.
+    The empty lists that stand in for such a file are never treated as the saved
+    state, neither to write from nor as proof that something is already gone."""
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
         try:
@@ -107,6 +111,8 @@ def _mutation(fn):
             raise ProtocolError("save_failed", "Could not save favorites") from exc
         try:
             self.load()
+            if self.unreadable:
+                raise ProtocolError("state_unreadable", "Could not read the saved favorites, so nothing was changed")
             return fn(self, *args, **kwargs)
         finally:
             os.close(fd)  # releases the lock
@@ -114,18 +120,16 @@ def _mutation(fn):
 
 
 class ProfileStore:
+    @classmethod
+    def unavailable(cls, path: str) -> "ProfileStore":
+        """An empty store that never writes, for when the store cannot be built."""
+        store = cls.__new__(cls)
+        store._init_fields(path)
+        store.unreadable = True
+        return store
+
     def __init__(self, path: str | None = None):
-        self.path = path or default_state_path()
-        self.favorites: list[dict] = []
-        self.recents: list[dict] = []
-        self.dismissed_update = ""
-        self.history: list[dict] = []
-        # History was turned off but deleting it has not succeeded yet (lock or
-        # write failure): shown in the panel and retried until it does.
-        self.history_clear_pending = False
-        # True while the state file exists but could not be read: writing then
-        # would replace the user's saved favorites and history with empty lists.
-        self.unreadable = False
+        self._init_fields(path or default_state_path())
         # The first read can move a rejected file aside, so it takes the lock too.
         # Without the lock, read only: nothing is moved, and writes stay blocked
         # (every change needs the lock) until a later change gets it.
@@ -138,6 +142,23 @@ class ProfileStore:
             self.load()
         finally:
             os.close(fd)
+
+    def _init_fields(self, path: str) -> None:
+        self.path = path
+        self.favorites: list[dict] = []
+        self.recents: list[dict] = []
+        self.dismissed_update = ""
+        self.history: list[dict] = []
+        # History was turned off but deleting it has not succeeded yet (lock, read
+        # or write failure): shown in the panel and retried until it does.
+        self.history_clear_pending = False
+        # True while the state file exists but could not be read: writing then
+        # would replace the user's saved favorites and history with empty lists.
+        self.unreadable = False
+        # Whether the last read found a state file in place. Raw history in it can
+        # include entries the sanitizer dropped, so an empty list in memory alone
+        # never proves the file holds no history.
+        self.on_disk = False
 
     # --- persistence -------------------------------------------------------
 
@@ -177,6 +198,7 @@ class ProfileStore:
     def load(self, set_aside: bool = True, _attempt: int = 0) -> None:
         """Read the state file. Callers hold the lock whenever `set_aside` is True."""
         self.unreadable = False
+        self.on_disk = False
         seen = None
         try:
             info = os.stat(self.path)
@@ -190,6 +212,7 @@ class ProfileStore:
             if not isinstance(raw, dict):
                 raise ValueError("not a JSON object")
             version = raw.get("version")
+            self.on_disk = True
             if isinstance(version, int) and not isinstance(version, bool) and version > STATE_VERSION:
                 # Written by a newer release: show it, but never rewrite it in the
                 # older format, which would drop whatever that release added.
@@ -240,6 +263,21 @@ class ProfileStore:
             except OSError:
                 return None
         return None  # every backup slot is taken: keep the file, block writes
+
+    def _remove_backups(self) -> None:
+        """Delete the `.corrupt` backups (files this store made from rejected state
+        files). Directories are never removed: this store never wrote one, so it
+        cannot hold history. Raises ProtocolError if a backup cannot be deleted."""
+        for n in range(MAX_BACKUPS):
+            dest = self.path + (".corrupt" if n == 0 else f".corrupt.{n}")
+            try:
+                if stat.S_ISDIR(os.lstat(dest).st_mode):
+                    continue
+                os.unlink(dest)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ProtocolError("save_failed", "Could not delete an old backup of the history") from exc
 
     @staticmethod
     def _history_entry(item: Any) -> dict | None:
@@ -432,8 +470,14 @@ class ProfileStore:
 
     @_mutation
     def clear_history(self) -> None:
-        # Runs on a fresh locked read, so entries another bridge saved are cleared too.
-        if not self.history:
+        # Runs on a fresh, confirmed read (see _mutation), so entries another bridge
+        # saved are cleared too. Done without writing only when there is no state
+        # file at all; otherwise the file is rewritten without history, which also
+        # removes raw entries the sanitizer had dropped from memory.
+        # Backups of rejected files can hold old history too; they go first.
+        self._remove_backups()
+        if not self.on_disk:
+            self.history = []
             self.history_clear_pending = False
             return
         previous = self.history

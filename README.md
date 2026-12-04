@@ -49,7 +49,7 @@ The restart loads the new panel files. When a new release is out, the Home tab s
 3. Optional: delete the favorites and history file, and any backups of it, with `rm -f ~/.config/omarchy/proton-for-omarchy-state.json*`.
 4. Optional: if you installed Proton VPN only for this plugin, run `sudo systemctl disable --now proton.VPN.service` and `sudo pacman -Rns proton-vpn-cli`.
 
-The plugin changes no system files. Its only writes are the favorites file above (with a small `.lock` file next to it, plus a `.corrupt` backup if it ever finds that file damaged) and two small per-session markers in `$XDG_RUNTIME_DIR` (startup connect, and when the current connection started), which are cleared at logout. Proton VPN settings belong to Proton's own config, which is kept so the Proton app still works.
+The plugin changes no system files. Its only writes are the favorites file above (with a small `.lock` file next to it, plus a `.corrupt` backup if it ever finds that file damaged; clearing or turning off connection history deletes those backups too, since they can hold old history) and two small per-session markers in `$XDG_RUNTIME_DIR` (startup connect, and when the current connection started), which are cleared at logout. Proton VPN settings belong to Proton's own config, which is kept so the Proton app still works.
 
 ## Permissions and system changes
 

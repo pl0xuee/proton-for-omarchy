@@ -70,6 +70,40 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(ProfileStore(self.store.path).history, [])
         self.assertFalse(self.events[-1][1]["historyClearPending"] if self.events[-1][0] == "profiles" else False)
 
+    def test_unreadable_file_keeps_history_deletion_pending(self):
+        import json
+        from unittest import mock
+        self.client._start_session({"name": "CH#12", "country": "CH"}, None)
+        self.client._finish_session()
+        with open(self.store.path) as fh:
+            saved = fh.read()
+        real_open = open
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            with self.assertRaises(ProtocolError) as ctx:
+                self.client.set_history_enabled(False)
+            self.assertEqual(ctx.exception.code, "history_clear_failed")
+            self.assertTrue(self.store.history_clear_pending)  # empty-because-unreadable is not "deleted"
+            asyncio.run(self.client.snapshot())  # a retry while still unreadable
+            self.assertTrue(self.store.history_clear_pending)
+        with real_open(self.store.path) as fh:
+            self.assertEqual(fh.read(), saved)
+        asyncio.run(self.client.snapshot())  # readable again: the retry deletes it
+        self.assertFalse(self.store.history_clear_pending)
+        with real_open(self.store.path) as fh:
+            self.assertEqual(json.load(fh)["history"], [])
+
+    def test_clearing_history_removes_entries_hidden_from_memory_and_backups(self):
+        import json
+        with open(self.store.path, "w") as fh:
+            json.dump({"favorites": [], "history": [{"server": "", "start": 5, "end": 1, "label": "dropped by the sanitizer"}]}, fh)
+        with open(self.store.path + ".corrupt", "w") as fh:
+            fh.write('{"history": [{"server": "CH#1"')  # an old damaged copy
+        self.client.set_history_enabled(False)
+        with open(self.store.path) as fh:
+            self.assertEqual(json.load(fh)["history"], [])
+        self.assertFalse(os.path.exists(self.store.path + ".corrupt"))
+        self.assertFalse(self.store.history_clear_pending)
+
     def test_session_marker_round_trip(self):
         import proton_client
         old = os.environ.get("XDG_RUNTIME_DIR")

@@ -283,7 +283,8 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    labelText: root.showCountry && root.svc && root.svc.connected && root.svc.server ? String(root.svc.server.country || "") : ""
+    // A vertical bar has no room beside the icon (the built-in battery drops its label the same way).
+    labelText: root.showCountry && !root.vertical && root.svc && root.svc.connected && root.svc.server ? String(root.svc.server.country || "") : ""
     tooltipText: root.svc ? root.svc.tooltipText : ""
     iconComponent: Component {
       Item {

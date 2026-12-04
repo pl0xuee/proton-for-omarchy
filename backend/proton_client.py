@@ -236,6 +236,12 @@ def _boot_time() -> float | None:
     return None
 
 
+def _this_boot(written_ns) -> bool:
+    """Whether a record written at this time (ns) is from this boot, or may be."""
+    boot = _boot_time()
+    return boot is None or written_ns is None or written_ns >= boot * 1e9
+
+
 def _protections_in_place() -> bool:
     try:
         names = os.listdir(SYS_NET)
@@ -363,6 +369,7 @@ class _SharedProtections:
         self._snapshots: list[dict] = []  # per connection: the record when it appeared, its id
         self._started = False
         self._start_undo: list[Callable[[], None]] | None = None
+        self.on_kept: Callable[[], None] | None = None  # told when a tear-down left protections on
 
     def _other_client_check(self, state, applying: bool = False,
                             ended_elsewhere: bool = False) -> Callable[[], bool] | None:
@@ -420,8 +427,7 @@ class _SharedProtections:
         # A record from before this boot names no connection of this boot: the
         # plugin's own, say, from a shutdown while connected, whose marker went
         # with the boot. A permanent kill switch that came back is the setting's.
-        boot = _boot_time()
-        return boot is None or record[2] is None or record[2] >= boot * 1e9
+        return _this_boot(record[2])
 
     def _record(self) -> tuple:
         """Proton's record: ("absent",), ("valid", connection id, written at in
@@ -488,31 +494,54 @@ class _SharedProtections:
             entry["id"] = live
         return entry["id"]
 
-    async def superseded(self, connection) -> bool:
+    async def superseded(self, connection, ending: bool = False) -> bool:
         """Since this connection appeared, Proton's record changed for another one:
         another client connected (the CLI may have exited already), so the record
         and the protections are that connection's, never this one's to clean up,
         change or write over. Unless ownership is clear, the step waits for it:
         a record being written is read again, and one that still cannot be read,
         or that is gone while another client runs (connecting, its record not yet
-        written), counts as another connection's. So does a tunnel that is up
-        after this connection removed its own record (another client's, its
-        record not yet written). A record that was already there when this
-        connection appeared (one from before a reboot) is no sign."""
+        written), counts as another connection's. So does a tunnel that is up,
+        or another client that runs, after this connection removed its own
+        record (another client's, or one connecting, its record not yet
+        written). A record that was already there when this
+        connection appeared (one from before a reboot) is no sign.
+
+        While the connection ends (its tear-down, or Error; not a server switch,
+        whose next connection Proton protects anyway), some records that have
+        not changed are no sign of its own either: none, for a connection that
+        never had an id (it failed before Proton set it up, or Proton removed
+        its profile), so while another client is involved, nothing is its own to
+        change; and one from this boot naming another connection, which was
+        there when this connection appeared, while a tunnel is up or another
+        client runs (a tunnel the connector did not know about)."""
         entry = self._entry(connection)
         connection_id = self._id_of(connection, entry)
-        if self._persistence is None or not connection_id:
+        if not connection_id:
+            return ending and self._another_client_involved()
+        if self._persistence is None:
             return False
         before = entry["record"] if entry is not None else None
         removed = entry is not None and entry["removed"]
+        others = before is not None and before[0] == "valid" and bool(before[1]) \
+            and before[1] not in (connection_id, _read_owned_id()) and _this_boot(before[2])
+        suspect = ending and (removed or others)
         for attempt in range(RECORD_SETTLE_TRIES):
             raw = self._record()
-            if before is not None and raw == before:
-                if not (removed and _tunnel_device_up()):
+            if before is not None and raw == before and raw[0] != "partial":
+                if suspect and _other_client_running():
+                    # This connection removed its own record (or the record is
+                    # another connection's), and another client runs: it may be
+                    # connecting, its kill switch already on and its record not yet
+                    # written, so ownership is unresolved.
+                    return True
+                if not (suspect and _tunnel_device_up()):
                     return False
-                # proton0 after this connection's own stop and record removal: once
-                # it has had a moment to go, it is another client's tunnel.
+                # proton0 after this connection's own stop: once it has had a
+                # moment to go, it is another client's tunnel.
             else:
+                # A partial record is unresolved even when it is the baseline: it
+                # is read again until it settles.
                 record = self._broken_as_absent(raw)
                 if record != raw:
                     return False  # left broken, its writer gone: nobody's, as Proton reads it
@@ -526,7 +555,7 @@ class _SharedProtections:
                 await asyncio.sleep(RECORD_SETTLE_DELAY)
         return True  # still unreadable, or a tunnel still up: whose it is is unknown
 
-    def _unless_superseded(self, check, connection) -> Callable[[], Any]:
+    def _unless_superseded(self, check, connection, ending: bool = False) -> Callable[[], Any]:
         """Every step for this connection stands down, whoever's it was and
         whatever ended it, once another connection is on record. Asked again
         before each shared operation (another client can take over between two
@@ -534,7 +563,7 @@ class _SharedProtections:
         async def other_client() -> bool:
             if check is not None and check():
                 return True
-            return await self.superseded(connection)
+            return await self.superseded(connection, ending)
         return other_client
 
     def rebase(self, connection, removed: bool) -> None:
@@ -611,14 +640,17 @@ class _SharedProtections:
             check = protections._other_client_check(state, ended_elsewhere=ended_elsewhere)
             if connection is not None:
                 protections.note(connection)
-                check = protections._unless_superseded(check, connection)
+                check = protections._unless_superseded(check, connection, _ending(state))
             if check is None or context is None:
                 return await update(state, *args, **kwargs)
             undo: list[Callable[[], None]] = []
             guard = protections._guard(context, connection, None, check, undo)
             if starting and protections._start_undo is not None:
                 protections._start_undo.extend(undo)  # kept until the start is over
-                return await update(state, *args, **kwargs)
+                result = await update(state, *args, **kwargs)
+                if guard.tripped and protections._last_type == 0:
+                    protections._kept(state)
+                return result
             try:
                 result = await update(state, *args, **kwargs)
                 if not guard.tripped:
@@ -626,6 +658,9 @@ class _SharedProtections:
                 return result
             finally:
                 _undo_all(undo)
+                if guard.tripped and protections._last_type == 0 and connection is not None \
+                        and connection is not protections.foreign:
+                    protections._kept(state)
 
         def guarded(method_name: str):
             original = getattr(connector, method_name)
@@ -635,7 +670,7 @@ class _SharedProtections:
                 check = protections._other_client_check(state, applying=True) if state is not None else None
                 connection = getattr(getattr(state, "context", None), "connection", None)
                 if connection is not None:  # the plugin's own one in Error, say, overtaken
-                    check = protections._unless_superseded(check, connection)
+                    check = protections._unless_superseded(check, connection, _ending(state))
                 if check is None:
                     return await original(*args, **kwargs)
                 undo: list[Callable[[], None]] = []
@@ -653,6 +688,21 @@ class _SharedProtections:
             if callable(getattr(connector, name, None)):
                 setattr(connector, name, guarded(name))
 
+    def _kept(self, state) -> None:
+        """A clean-up (the plugin's own connection ending, or the start) stood
+        down for another client: the kill switch, if on, stays on. With no
+        tunnel up it blocks traffic, so the user is told; not for a permanent
+        Kill Switch, which the panel shows anyway, or a server switch."""
+        context = getattr(state, "context", None)
+        if getattr(context, "reconnection", None) is not None \
+                or int(getattr(context, "kill_switch_setting", 0) or 0) == 2:
+            return
+        if self.on_kept is not None and _protections_in_place() and not _tunnel_device_up():
+            try:
+                self.on_kept()
+            except Exception:  # noqa: BLE001
+                log.warning("could not report protections left on")
+
     def take_held(self) -> bool:
         held, self.held = self.held, False
         return held
@@ -660,6 +710,12 @@ class _SharedProtections:
     def end_start(self) -> None:
         undo, self._start_undo = self._start_undo or [], None
         _undo_all(undo)
+
+
+def _ending(state) -> bool:
+    """A connection ending (its tear-down, or Error), not a server switch."""
+    context = getattr(state, "context", None)
+    return int(getattr(state, "type", -1)) in (0, 4) and getattr(context, "reconnection", None) is None
 
 
 def _always() -> bool:
@@ -1198,6 +1254,7 @@ class ProtonClient:
         try:
             self.api = ProtonVPNAPI(ClientTypeMetadata(type="cli"))
             self.protections = _SharedProtections()
+            self.protections.on_kept = lambda: self.emit("notice", {"code": "kept_for_other_client"})
             self.connector = await _start_connector(self.api, self.mods.get("VPNConnector"), self.protections)
             self.connector.register(self)
         except Exception as exc:  # noqa: BLE001 - keyring/D-Bus failures surface in the snapshot
@@ -2497,11 +2554,24 @@ class ProtonClient:
         current = _connection_id(self.connector.current_connection) if self.connector else ""
         return bool(current) and current == _read_owned_id()
 
+    def _own_connection_failed(self) -> bool:
+        """The plugin's own connection is in Error (it may have lost its id)."""
+        state = getattr(self.connector, "current_state", None)
+        if state is None or int(getattr(state, "type", -1)) != 4:
+            return False
+        connection = getattr(getattr(state, "context", None), "connection", None)
+        protections = getattr(self, "protections", None)
+        return connection is not None and not (protections is not None and protections.is_foreign(connection))
+
     async def logout(self) -> dict:
         self._require_login()
         # Only the plugin's own tunnel goes down with its sign-out; one the Proton
         # app started stays up (and can still be disconnected from the panel).
         if self.connector.is_connection_active and self._owns_current_connection():
+            await self.disconnect()
+        elif self._own_connection_failed():
+            # Its tunnel dropped, its kill switch still on: Proton's clean-up
+            # turns it off, unless another client may own it by now.
             await self.disconnect()
         kept = _logout_this_session_only(self.api)
         try:

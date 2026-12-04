@@ -283,6 +283,7 @@
   "notify.startupFailed": "Proton VPN n’a pas pu se connecter à l’ouverture de session",
   "notify.startupLeftToOther": "Connexion à l’ouverture de session laissée à un autre client Proton VPN",
   "notify.startupLeftToOtherBody": "Le Kill Switch reste activé et bloque le trafic jusqu’à ce que vous vous connectiez ici ou dans ce client",
+  "notify.keptForOtherClient": "Kill Switch laissé activé pour un autre client Proton VPN",
   "notify.heldForOtherClient": "Réglage enregistré pour votre prochaine connexion",
   "notify.heldForOtherClientBody": "Un autre client Proton VPN est actif : son Kill Switch et son Split Tunneling n’ont pas été modifiés",
   "home.unprotectedTitle": "Vous n'êtes pas protégé",

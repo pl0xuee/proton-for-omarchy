@@ -278,6 +278,7 @@
   "notify.startupFailed": "Proton VPN kunde inte ansluta vid inloggning",
   "notify.startupLeftToOther": "Anslutning vid inloggning lämnades åt en annan Proton VPN-klient",
   "notify.startupLeftToOtherBody": "Kill Switch förblir på och blockerar trafik tills du ansluter här eller i den klienten",
+  "notify.keptForOtherClient": "Kill Switch lämnad på för en annan Proton VPN-klient",
   "notify.heldForOtherClient": "Inställningen sparad till nästa anslutning",
   "notify.heldForOtherClientBody": "En annan Proton VPN-klient är aktiv, så dess Kill Switch och Split Tunneling lämnades orörda",
   "home.unprotectedTitle": "Du är inte skyddad",

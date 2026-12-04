@@ -228,6 +228,15 @@ Item {
     else if (type === "servers_updated") _applyServers(data)
     else if (type === "fido2_prompt") fido2Prompt = String((data && data.kind) || "")
     else if (type === "auth") _applyAuthEvent(data)
+    else if (type === "notice") _applyNotice(data)
+  }
+
+  // The plugin's own connection ended while another Proton VPN client may be
+  // connecting: its clean-up left the shared kill switch as it was.
+  function _applyNotice(data) {
+    if (String((data && data.code) || "") === "kept_for_other_client")
+      notify(strings.t("notify.keptForOtherClient", "Kill switch left on for another Proton VPN client"),
+             strings.t("notify.startupLeftToOtherBody", "The kill switch stays on, blocking traffic, until you connect here or in that client"), true)
   }
 
   function _applySnapshot(s) {

@@ -135,6 +135,7 @@
   "notify.error": "Proton VPN connection problem",
   "notify.heldForOtherClient": "Setting saved for your next connection",
   "notify.heldForOtherClientBody": "Another Proton VPN client is active, so its Kill Switch and Split Tunneling were left as they are",
+  "notify.keptForOtherClient": "Kill switch left on for another Proton VPN client",
   "notify.startupFailed": "Proton VPN could not connect at login",
   "notify.startupLeftToOther": "Connect at login left to another Proton VPN client",
   "notify.startupLeftToOtherBody": "The kill switch stays on, blocking traffic, until you connect here or in that client",

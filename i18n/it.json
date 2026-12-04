@@ -278,6 +278,7 @@
   "notify.startupFailed": "Proton VPN non è riuscito a connettersi all’accesso",
   "notify.startupLeftToOther": "Connessione all’accesso lasciata a un altro client Proton VPN",
   "notify.startupLeftToOtherBody": "Il Kill Switch resta attivo e blocca il traffico finché non ti connetti qui o in quel client",
+  "notify.keptForOtherClient": "Kill Switch lasciato attivo per un altro client Proton VPN",
   "notify.heldForOtherClient": "Impostazione salvata per la prossima connessione",
   "notify.heldForOtherClientBody": "Un altro client Proton VPN è attivo, quindi il suo Kill Switch e lo Split Tunneling non sono stati modificati",
   "home.unprotectedTitle": "Non sei protetto",

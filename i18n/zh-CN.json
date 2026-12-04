@@ -273,6 +273,7 @@
   "notify.startupFailed": "登录时 Proton VPN 无法连接",
   "notify.startupLeftToOther": "登录时连接已交给另一个 Proton VPN 客户端",
   "notify.startupLeftToOtherBody": "在你于此处或该客户端中连接之前，Kill Switch 保持开启并阻止流量",
+  "notify.keptForOtherClient": "已为另一个 Proton VPN 客户端保持 Kill Switch 开启",
   "notify.heldForOtherClient": "设置已保存，下次连接时生效",
   "notify.heldForOtherClientBody": "另一个 Proton VPN 客户端处于活动状态，因此未更改其 Kill Switch 和 Split Tunneling",
   "home.unprotectedTitle": "未受保护",

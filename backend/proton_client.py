@@ -1415,30 +1415,107 @@ def _undo_swap(side: str, path: str, staged: dict) -> None:
     was written since (or replaced): newer, so it goes back in place."""
     _exchange(side, path)
     if not _same_file(side, staged):
-        _exchange(side, path)
+        _put_newer_back(side, path, _file_identity(path))
 
 
 def _put_newer_back(side: str, path: str, displaced) -> None:
     """`side` holds a write another client made into the staged record while it
-    was in place, newer than the displaced record now back at the path: swapped
-    in, then the file swapped out checked; unless it is exactly that displaced
-    record, it was written since, and goes back in place."""
+    was in place, newer than the displaced record now back at the path. It is
+    given exactly the displaced record's access (owner, group, extended
+    attributes, mode) first; if that cannot be, the displaced record stays.
+    Then swapped in, and the file swapped out checked: unless it is exactly that
+    displaced record, with that same access, it was changed since, and goes back
+    in place."""
+    try:
+        fd = os.open(side, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "not a record file")
+            _copy_access_metadata(path, fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        log.warning("kept the connection record whose access could not be carried over: %s", type(exc).__name__)
+        return
     _exchange(side, path)
-    if not _same_file(side, displaced):
+    if not _same_file(side, displaced) or _access_metadata(side) != _access_metadata(path):
         _exchange(side, path)  # it had changed since: newer still, back it goes
 
 
+def _xattrs(target) -> dict:
+    """A file's extended attributes (POSIX ACLs, SELinux label, user.*): by path
+    (never followed) or open file; none where the filesystem has none."""
+    follow = {} if isinstance(target, int) else {"follow_symlinks": False}
+    try:
+        names = os.listxattr(target, **follow)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return {}
+        raise
+    return {name: os.getxattr(target, name, **follow) for name in names}
+
+
+def _access_metadata(path: str) -> tuple | None:
+    """Who may use a record file and how: owner, group, mode and every extended
+    attribute (its access ACL among them). None if it cannot be read or is not
+    a regular file."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode), tuple(sorted(_xattrs(path).items())))
+    except OSError:
+        return None
+
+
+def _copy_access_metadata(source: str, fd: int) -> None:
+    """Give the staged record (open as `fd`) exactly the record's access: its
+    owner and group, its extended attributes (an access ACL included, and none
+    of the directory's default entries it does not have), then its mode.
+    OSError if any of it cannot be carried over, or `source` is not a regular
+    file (a symlink put there meanwhile)."""
+    st = os.lstat(source)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "the record is not a regular file")
+    if (os.fstat(fd).st_uid, os.fstat(fd).st_gid) != (st.st_uid, st.st_gid):
+        os.fchown(fd, st.st_uid, st.st_gid)
+    wanted = _xattrs(source)
+    for name in _xattrs(fd):
+        if name not in wanted:
+            os.removexattr(fd, name)
+    for name, value in wanted.items():
+        os.setxattr(fd, name, value)
+    os.fchmod(fd, stat.S_IMODE(st.st_mode))
+    if (os.fstat(fd).st_uid, os.fstat(fd).st_gid, stat.S_IMODE(os.fstat(fd).st_mode)) \
+            != (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) or _xattrs(fd) != wanted:
+        raise OSError(errno.EPERM, "the record's access could not be carried over")
+
+
 def _swap_in_record(path: str, data: bytes, may_replace) -> bool:
+    """_swap_in_record_once, staged again (with the new record's access) while a
+    record appears at the path between the look and the move."""
+    for _ in range(3):
+        done = _swap_in_record_once(path, data, may_replace)
+        if done is not None:
+            return done
+    return False  # written over and over meanwhile: left as it is
+
+
+def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
     """Put `data` at the record's path, complete, in one step: moved there only
     if no record is (renameat2 RENAME_NOREPLACE), or swapped in for the current
     one (RENAME_EXCHANGE) and then checked on the very file it replaced,
-    `may_replace(bytes, mtime)`. One that is not the plugin's to replace is
+    `may_replace(bytes, mtime)`. The staged record carries the current one's
+    owner, group, extended attributes (its ACL) and mode, or none is replaced,
+    and the swap stands only while the record it replaced had exactly that
+    access. One that is not the plugin's to replace is
     swapped straight back; a write another client made into the plugin's while it
     was in place, the newest, is the one left. Each step is journaled first
     (the staged record's identity, the decision, the displaced record's identity)
     so a process stopped midway is undone at the next start
     (_recover_side_records). A record set aside is never deleted unless it is
-    known to be replaceable or superseded. True if `data` stays."""
+    known to be replaceable or superseded. True if `data` stays; None if a
+    record appeared meanwhile, for it to be staged again."""
     try:
         current = os.lstat(path)
     except FileNotFoundError:
@@ -1451,10 +1528,18 @@ def _swap_in_record(path: str, data: bytes, may_replace) -> bool:
     _write_journal(journal, staged)  # before the side file exists
     holds = "disposable"  # what `side` holds: the plugin's bytes so far
     try:
-        fd = os.open(side, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666)
+        # Over a record, created open to no one else (a default ACL masked off
+        # too) until it carries that record's access; with no record, as
+        # Proton's own write would create it.
+        fd = os.open(side, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o666 if current is None else 0o600)
         with os.fdopen(fd, "wb") as fh:
             if current is not None:
-                os.fchmod(fh.fileno(), stat.S_IMODE(current.st_mode))  # as Proton's in-place write keeps it
+                try:  # as Proton's in-place write keeps it: owner, group, ACL, attributes, mode
+                    _copy_access_metadata(path, fh.fileno())
+                except OSError as exc:
+                    log.warning("left the connection record as it is: %s", type(exc).__name__)
+                    return False
             fh.write(data)
             fh.flush()
             written = os.fstat(fh.fileno())
@@ -1464,15 +1549,11 @@ def _swap_in_record(path: str, data: bytes, may_replace) -> bool:
             try:
                 if _put_back(side, path):
                     return True  # no record was there: the plugin's, complete, in one step
+                return None  # written meanwhile: staged again, with that record's access
             except FileExistsError:
-                pass
+                return None
             except OSError as exc:
                 log.warning("left the connection record as it is: %s", type(exc).__name__)
-                return False
-            try:  # written meanwhile: decided like any other
-                if not stat.S_ISREG(os.lstat(path).st_mode):
-                    return False
-            except FileNotFoundError:
                 return False
         try:
             _exchange(side, path)
@@ -1484,7 +1565,12 @@ def _swap_in_record(path: str, data: bytes, may_replace) -> bool:
         holds = "replaced"
         old = _read_record_file(side)
         try:
-            replaceable = old is not None and bool(may_replace(old[0], old[1]))
+            # Only over a record whose access (owner, group, ACL, attributes, mode)
+            # the plugin's carries exactly; any other is left in place.
+            replaced_access = _access_metadata(side)
+            replaceable = old is not None and replaced_access is not None \
+                and replaced_access == _access_metadata(path) \
+                and bool(may_replace(old[0], old[1]))
         except Exception:  # noqa: BLE001 - whose it is cannot be told: it stays
             replaceable = False
         if replaceable:

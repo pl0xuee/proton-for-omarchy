@@ -1631,6 +1631,189 @@ class SignOutTests(unittest.TestCase):
             self.assertEqual(fh.read(), b"mine")
         self.assertEqual([n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal"))], [])
 
+    def acl(self, *entries):
+        import struct
+        return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)
+
+    def test_a_replaced_record_keeps_exactly_its_access(self):
+        # The record has its own access ACL and attributes, and the directory has
+        # default ACL entries the record never had: the plugin's record carries
+        # the record's access exactly, or the record is left in place.
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        undefined = 0xFFFFFFFF
+        named = self.acl((1, 6, undefined), (2, 6, 12345), (4, 4, undefined), (0x10, 6, undefined),
+                         (0x20, 0, undefined))
+        default = self.acl((1, 6, undefined), (2, 7, 54321), (4, 4, undefined), (0x10, 7, undefined),
+                           (0x20, 4, undefined))
+        yes = lambda d, m: True
+        self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+        try:
+            os.setxattr(path, "user.origin", b"proton")
+            os.setxattr(path, "system.posix_acl_access", named)
+            os.setxattr(self.record_dir, "system.posix_acl_default", default)
+        except OSError:
+            self.skipTest("no ACLs or extended attributes here")
+        before = proton_client._access_metadata(path)
+        self.assertTrue(proton_client._swap_in_record(path, b"mine", yes))
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"mine")
+        self.assertEqual(proton_client._access_metadata(path), before)
+        # No access ACL on the record: none from the directory's defaults either.
+        os.removexattr(path, "system.posix_acl_access")
+        os.chmod(path, 0o640)
+        before = proton_client._access_metadata(path)
+        self.assertTrue(proton_client._swap_in_record(path, b"mine again", yes))
+        self.assertEqual(proton_client._access_metadata(path), before)
+        self.assertNotIn("system.posix_acl_access", os.listxattr(path))
+        # Access that cannot be carried over: the record is left in place.
+        with mock.patch.object(proton_client.os, "setxattr", side_effect=PermissionError(1, "EPERM")):
+            self.assertFalse(proton_client._swap_in_record(path, b"other", yes))
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"mine again")
+        # Its access changed between the copy and the swap: the swap is undone.
+        real_exchange, calls = proton_client._exchange, []
+
+        def exchange(a, b):
+            calls.append(a)
+            if len(calls) == 1:
+                os.chmod(path, 0o600)
+            real_exchange(a, b)
+        with mock.patch.object(proton_client, "_exchange", exchange):
+            self.assertFalse(proton_client._swap_in_record(path, b"other", yes))
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"mine again")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        os.removexattr(self.record_dir, "system.posix_acl_default")
+        self.assertEqual([n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal"))], [])
+
+    def test_the_record_never_sits_at_the_path_with_access_it_did_not_have(self):
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        yes = lambda d, m: True
+
+        def fresh(mode):
+            if os.path.lexists(path):
+                os.unlink(path)
+            self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+            os.chmod(path, mode)
+
+        def content():
+            with open(path, "rb") as fh:
+                return fh.read()
+        real_copy = proton_client._copy_access_metadata
+        # A symlink put at the path before the access is copied: nothing of its
+        # (mode 0777) is carried over, and the symlink is left as it is.
+        fresh(0o600)
+        target = os.path.join(self.tmp.name, "elsewhere.json")
+
+        def to_symlink(source, fd):
+            os.replace(path, target)
+            os.symlink(target, path)
+            return real_copy(source, fd)
+        with mock.patch.object(proton_client, "_copy_access_metadata", to_symlink), \
+                mock.patch.object(proton_client, "_exchange", side_effect=AssertionError("swapped in")):
+            self.assertFalse(proton_client._swap_in_record(path, b"mine", yes))
+        self.assertTrue(os.path.islink(path))
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+        os.unlink(path)
+        # The staged record is open to no one else before it carries the
+        # record's access, even under a directory default ACL that grants more.
+        undefined = 0xFFFFFFFF
+        default = self.acl((1, 6, undefined), (2, 6, 54321), (4, 4, undefined), (0x10, 6, undefined),
+                           (0x20, 4, undefined))
+        fresh(0o600)
+        try:
+            os.setxattr(self.record_dir, "system.posix_acl_default", default)
+        except OSError:
+            self.skipTest("no ACLs here")
+        seen = []
+
+        def look(source, fd):
+            seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
+            return real_copy(source, fd)
+        with mock.patch.object(proton_client, "_copy_access_metadata", look):
+            self.assertTrue(proton_client._swap_in_record(path, b"mine", yes))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0] & 0o077, 0)
+        os.removexattr(self.record_dir, "system.posix_acl_default")
+        # No record at the look, one (mode 0600) written just before the move: the
+        # plugin's record is staged again with that record's access.
+        os.unlink(path)
+        real_put_back = proton_client._put_back
+
+        def appears(side, dest):
+            if not os.path.lexists(dest):
+                fresh(0o600)
+            return real_put_back(side, dest)
+        with mock.patch.object(proton_client, "_put_back", appears):
+            self.assertTrue(proton_client._swap_in_record(path, b"mine", yes))
+        self.assertEqual(content(), b"mine")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        # The record's access narrowed between the copy and the swap, and another
+        # client wrote into the plugin's record while it was in place: that newer
+        # write is kept, with the record's access as it is now.
+        real_exchange, calls = proton_client._exchange, []
+
+        def narrowed(a, b):
+            calls.append(a)
+            if len(calls) == 1:
+                os.chmod(path, 0o600)
+            elif len(calls) == 2:
+                with open(path, "w") as fh:  # into the plugin's record, in place
+                    fh.write("newer")
+            real_exchange(a, b)
+        fresh(0o640)
+        with mock.patch.object(proton_client, "_exchange", narrowed):
+            self.assertFalse(proton_client._swap_in_record(path, b"mine", yes))
+        self.assertEqual(content(), b"newer")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        # The same, with the plugin process stopped before its check: the next
+        # start keeps that newer write, with the record's access.
+        def stop(target):
+            raise KeyboardInterrupt
+        fresh(0o640)
+        del calls[:]
+        with mock.patch.object(proton_client, "_exchange", narrowed), \
+                mock.patch.object(proton_client, "_access_metadata", stop):
+            self.stopped_midway(path, lambda p, m: proton_client._swap_in_record(p, b"mine", m))
+        with open(path, "w") as fh:
+            fh.write("newer")
+        proton_client._recover_side_records(path)
+        self.assertEqual(content(), b"newer")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        # Newer, but its access cannot be carried over: the record stays.
+        def only_once(source, fd):
+            if only_once.done:
+                raise PermissionError(1, "EPERM")
+            only_once.done = True
+            return real_copy(source, fd)
+        only_once.done = False
+        fresh(0o640)
+        del calls[:]
+        with mock.patch.object(proton_client, "_exchange", narrowed), \
+                mock.patch.object(proton_client, "_copy_access_metadata", only_once):
+            self.assertFalse(proton_client._swap_in_record(path, b"mine", yes))
+        self.assertNotEqual(content(), b"newer")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        # Its access narrowed again just as the newer write went back: that
+        # record, with its access, stays.
+        def narrowed_again(source, fd):
+            real_copy(source, fd)
+            if narrowed_again.done:
+                os.chmod(path, 0o400)
+            narrowed_again.done = True
+        narrowed_again.done = False
+        fresh(0o640)
+        del calls[:]
+        with mock.patch.object(proton_client, "_exchange", narrowed), \
+                mock.patch.object(proton_client, "_copy_access_metadata", narrowed_again):
+            self.assertFalse(proton_client._swap_in_record(path, b"mine", yes))
+        self.assertNotEqual(content(), b"newer")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o400)
+        os.chmod(path, 0o600)
+        self.assertEqual([n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal"))], [])
+
     def test_recovery_runs_in_one_plugin_process_at_a_time_and_never_hangs(self):
         import fcntl
         path = os.path.join(self.record_dir, "connection_persistence.json")

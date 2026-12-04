@@ -58,6 +58,140 @@ class FakeApi:
         await vpn_connector.disconnect()
 
 
+class FakeKillSwitch:
+    def __init__(self, log):
+        self.log = log
+
+    async def enable(self, *args, **kwargs):
+        self.log.append("kill switch on")
+
+    async def disable(self):
+        self.log.append("kill switch off")
+
+    async def enable_ipv6_leak_protection(self):
+        self.log.append("ipv6 protection on")
+
+    async def disable_ipv6_leak_protection(self):
+        self.log.append("ipv6 protection off")
+
+
+class FakeSplitTunneling:
+    def __init__(self, log):
+        self.log = log
+
+    async def clear_config(self):
+        self.log.append("split tunneling cleared")
+
+
+class FakeConnection:
+    """Proton's NetworkManager connection, reduced to the steps of start()."""
+
+    def __init__(self, server, log, during_setup):
+        self._unique_id = "plugin-tunnel"
+        self.server, self.log, self.during_setup = server, log, during_setup
+
+    def start_connection_async(self, nm_connection):
+        import concurrent.futures
+        self.log.append("activated on proton0")
+        future = concurrent.futures.Future()
+        future.set_result(object())
+        return future
+
+    async def remove_connection(self, nm_connection):
+        self.log.append("profile removed")
+
+    async def add_persistence(self):
+        self.log.append("shared record written")
+
+    async def remove_persistence(self):
+        self.log.append("shared record removed")
+
+    async def start(self):  # like LinuxNetworkManager.start
+        await self.during_setup("reachability")
+        self.log.append("profile added")
+        await self.during_setup("profile")
+        future = self.start_connection_async("nm-profile")
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, future.result)
+        except Exception:  # noqa: BLE001 - GLib.GError in Proton's backend
+            await self.remove_connection("nm-profile")
+            return False
+        return True
+
+
+class MachineConnector(FakeConnector):
+    """Proton's VPNConnector and state machine, in the order they run: events
+    are handled one at a time under the connector's lock, a Down while
+    connecting goes through Disconnecting, and the connection's Disconnected
+    event arrives later as a queued task (Publisher.notify), as in the library."""
+
+    def __init__(self, states, log, during_setup, report):
+        super().__init__()
+        self.states, self.log, self.during_setup, self.report = states, log, during_setup, report
+        self._registry = SimpleNamespace(get=lambda protocol: FakeConnection)
+        self._lock = asyncio.Lock()
+        self.queued = set()
+        self.state = 0
+
+    def _set(self, kind):
+        self.state = kind
+        self.report(SimpleNamespace(type=kind, context=SimpleNamespace(
+            connection=self.current_connection, event=None)))
+
+    def _queue(self, name):
+        task = asyncio.get_running_loop().create_task(self._event(name))
+        self.queued.add(task)
+        task.add_done_callback(self.queued.discard)
+
+    async def _event(self, name):
+        async with self._lock:
+            if name == "down" and self.state == 1:
+                self._set(3)  # Disconnecting.run_tasks: stop() finds no active NM connection
+                self._queue("disconnected")
+            elif name in ("down", "disconnected") and self.state != 0:
+                await self._disconnected()
+
+    async def _disconnected(self):
+        connection = self.current_connection
+        if connection is not None:  # Disconnected.run_tasks
+            await connection.remove_persistence()
+        await self.states.StateContext.kill_switch.disable()
+        await self.states.StateContext.kill_switch.disable_ipv6_leak_protection()
+        if self.states.StateContext.split_tunneling:
+            await self.states.StateContext.split_tunneling.clear_config()
+        self.is_connection_active = False
+        self._set(0)  # subscribers hear of Disconnected after its tasks
+        self.current_connection = None
+        self.states.StateContext.kill_switch = FakeKillSwitch(self.log)  # _set_ks_impl
+
+    async def connect(self, server, protocol=None):
+        await self.during_setup("settings")
+        # _set_ks_setting picks a fresh kill switch implementation, then the connection is built.
+        self.states.StateContext.kill_switch = FakeKillSwitch(self.log)
+        protocol_type = self._registry.get(protocol)
+        connection = protocol_type(server, self.log, self.during_setup)
+        async with self._lock:
+            if self.state == 4:  # Up in Error: Disconnecting, then Disconnected with a reconnection
+                self._set(3)
+                await self.during_setup("old connection stopped")
+                await self.current_connection.remove_persistence()
+                await self.states.StateContext.kill_switch.enable(permanent=False)
+                self._set(0)
+            self.current_connection = connection
+            self._set(1)  # Connecting.run_tasks
+            await self.states.StateContext.kill_switch.enable(server, permanent=False)
+            if await connection.start():
+                self.is_connection_active = True
+                self._set(2)
+            else:
+                await connection.add_persistence()  # Error.run_tasks
+                self._set(4)
+
+    async def disconnect(self):
+        self.disconnects += 1
+        await self._event("down")
+
+
 def note_owned(connection_id):
     getattr(proton_client, "_write_owned_id", lambda _id: None)(connection_id)
 
@@ -190,6 +324,143 @@ class SignOutTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "already_connected")
         self.assertEqual(connected, [])  # the official tunnel was never taken over
 
+    def connect_at_login_with(self, app_connects_at, cancel_at=None, after_failed=False):
+        """Runs a connect at login through the connector's whole set-up; the
+        official app brings its tunnel up at the given step."""
+        from unittest import mock
+        log = []
+
+        class StateContext:
+            kill_switch = FakeKillSwitch(log)
+            split_tunneling = FakeSplitTunneling(log)
+        states = SimpleNamespace(StateContext=StateContext)
+
+        seen = []
+
+        async def during_setup(step):
+            seen.append(step)
+            if step == app_connects_at:
+                self.app_tunnel_device_up()
+            if step == cancel_at:
+                await asyncio.sleep(5)  # a slow reachability check
+        connector = MachineConnector(states, log, during_setup, self.client.status_update)
+        if after_failed:  # the last connect failed, so Proton's connector is in Error
+            connector.state = 4
+            connector.current_connection = SimpleNamespace(remove_persistence=self._old_record_removal(log))
+        registry = connector._registry
+        self.client.connector = connector
+        self.client.api._connector = connector
+        self.client.mods = {"states": states}
+
+        class Refresher:
+            async def update_certificate_if_necessary(inner):
+                return None
+
+            async def get_up_to_date_client_config(inner):
+                return object()
+
+            async def enable(inner):
+                return None
+
+            async def disable(inner):
+                return None
+
+        async def load_settings():
+            return SimpleNamespace(protocol="wireguard")
+
+        async def network_up(name):
+            return None
+        self.client.api.refresher = Refresher()
+        self.client.api.load_settings = load_settings
+        connector.get_vpn_server = lambda logical, config: "server"
+        self.client._wait_for_network = network_up
+        logical = SimpleNamespace(name="CH#1")
+        target = {"targetType": "fastest", "features": []}
+        async def run():
+            task = asyncio.ensure_future(self.client._connect(target, wait_for_network=True))
+            if cancel_at is not None:
+                while app_connects_at not in seen:
+                    await asyncio.sleep(0)
+                await asyncio.sleep(0.01)
+                task.cancel()  # the user cancels, or picks a server, mid set-up
+            try:
+                outcome = await task
+            except (ProtocolError, asyncio.CancelledError) as exc:
+                outcome = exc
+            while any(not t.done() for t in connector.queued):  # Proton's queued events finish
+                await asyncio.sleep(0.001)
+            return outcome
+        with mock.patch.object(ProtonClient, "_resolve", return_value=(logical, target)):
+            result = asyncio.run(run())
+        # Nothing of the guard is left in Proton's connector afterwards.
+        self.assertIs(connector._registry, registry)
+        self.assertIsInstance(StateContext.kill_switch, FakeKillSwitch)
+        self.assertIsInstance(StateContext.split_tunneling, FakeSplitTunneling)
+        return result, log, connector
+
+    def test_connect_at_login_stands_down_for_a_tunnel_that_comes_up_during_set_up(self):
+        for step in ("reachability", "profile"):
+            with self.subTest(app_connects_during=step):
+                result, log, connector = self.connect_at_login_with(step)
+                self.assertIsInstance(result, ProtocolError)
+                self.assertEqual(result.code, "already_connected")
+                self.assertNotIn("activated on proton0", log)  # the app's tunnel is not taken over
+                self.assertIn("profile removed", log)
+                # The kill switch was on before the app's tunnel came up; the app has
+                # set it up for its own tunnel since, so the plugin leaves it.
+                self.assertEqual([e for e in log if "kill switch" in e or "ipv6" in e], ["kill switch on"])
+                self.assertNotIn("split tunneling cleared", log)
+                self.assertNotIn("shared record written", log)
+                self.assertNotIn("shared record removed", log)
+                self.assertEqual(connector.state, 0)  # the plugin's connector is back to disconnected
+                self.assertFalse(connector.is_connection_active)
+                os.unlink(os.path.join(self.sys_net, "proton0"))
+
+    def test_connect_at_login_never_turns_the_kill_switch_on_over_another_tunnel(self):
+        result, log, connector = self.connect_at_login_with("settings")
+        self.assertIsInstance(result, ProtocolError)
+        self.assertEqual(result.code, "already_connected")
+        self.assertNotIn("activated on proton0", log)
+        self.assertEqual([e for e in log if "kill switch" in e or "ipv6" in e], [])
+        self.assertEqual(connector.state, 0)
+
+    def test_cancelling_a_login_connect_that_stood_down_leaves_the_apps_kill_switch(self):
+        # The guard stands down at the kill switch, then the connect is cancelled while
+        # Proton still checks the server: its tear-down goes Connecting, Disconnecting,
+        # then a queued Disconnected, which must find the kill switch still guarded.
+        result, log, connector = self.connect_at_login_with("settings", cancel_at="reachability")
+        self.assertIsInstance(result, asyncio.CancelledError)
+        self.assertNotIn("activated on proton0", log)
+        self.assertEqual([e for e in log if "kill switch" in e or "ipv6" in e], [])
+        self.assertNotIn("split tunneling cleared", log)
+        self.assertNotIn("shared record removed", log)
+        self.assertEqual(connector.state, 0)
+        self.assertIsNone(self.client._login_guard)
+
+    @staticmethod
+    def _old_record_removal(log):
+        async def remove_persistence():
+            log.append("shared record removed")
+        return remove_persistence
+
+    def test_connect_at_login_after_a_failed_connect_keeps_the_apps_connection_record(self):
+        # Proton first tears the failed connection down, removing the shared record,
+        # which by then is the app's if the app connected meanwhile.
+        result, log, connector = self.connect_at_login_with("old connection stopped", after_failed=True)
+        self.assertIsInstance(result, ProtocolError)
+        self.assertEqual(result.code, "already_connected")
+        self.assertNotIn("shared record removed", log)
+        self.assertNotIn("activated on proton0", log)
+        self.assertEqual([e for e in log if "kill switch" in e or "ipv6" in e], [])
+        self.assertEqual(connector.state, 0)
+
+    def test_connect_at_login_connects_when_no_other_tunnel_comes_up(self):
+        result, log, connector = self.connect_at_login_with(None)
+        self.assertEqual(result, {"server": "CH#1"})
+        self.assertEqual(log, ["kill switch on", "profile added", "activated on proton0"])
+        self.assertEqual(connector.state, 2)
+        self.assertEqual(proton_client._read_owned_id(), "plugin-tunnel")
+
     def test_the_library_still_has_the_hook_used(self):
         try:
             from proton.vpn.core.api import ProtonVPNAPI
@@ -212,6 +483,46 @@ class SignOutTests(unittest.TestCase):
             return
         self.assertEqual(Protun.VIRTUAL_DEVICE_NAME, proton_client.TUNNEL_DEVICE)
         self.assertIn("self._settings = None", inspect.getsource(SettingsPersistence.delete))
+
+    def test_the_library_still_sets_connections_up_in_the_order_guarded(self):
+        try:
+            from proton.vpn.core.vpnconnector import VPNConnector
+            from proton.vpn.connection import states
+            from proton.vpn.backend.networkmanager.core.networkmanager import LinuxNetworkManager
+            from proton.vpn.backend.networkmanager.protocol.protun.protun import Protun
+            from gi.repository import GLib
+        except Exception:  # noqa: BLE001
+            self.skipTest("Proton VPN library not installed")
+        # The kill switch is picked before the connection is built from the registry.
+        source = inspect.getsource(VPNConnector.connect)
+        self.assertLess(source.index("_set_ks_setting"), source.index("self._registry.get(protocol)"))
+        self.assertTrue(hasattr(states.StateContext, "kill_switch"))
+        self.assertTrue(hasattr(states.StateContext, "split_tunneling"))
+        # Connecting turns the kill switch on, then starts the connection.
+        source = inspect.getsource(states.Connecting.run_tasks)
+        self.assertLess(source.index("self.context.kill_switch.enable"), source.index("self.context.connection.start()"))
+        # start() activates through the connection's own method, and a GLib error
+        # there removes the profile it added.
+        source = inspect.getsource(LinuxNetworkManager.start)
+        activation = source.index("self.start_connection_async(connection)")
+        self.assertLess(source.index("self.setup()"), activation)
+        self.assertIn("except GLib.GError", source[activation:])
+        self.assertIn("self.remove_connection(connection)", source[activation:])
+        self.assertIs(GLib.GError, GLib.Error)
+        self.assertIn("nm_client.start_connection_async", inspect.getsource(Protun.start_connection_async))
+        # The steps the guard leaves alone after standing down.
+        self.assertIn("self.context.connection.add_persistence()", inspect.getsource(states.Error.run_tasks))
+        # A Down while connecting goes through Disconnecting, whose stop() sends the
+        # connection's Disconnected event; from Error it is Disconnected straight away.
+        self.assertIn("return Disconnecting(", inspect.getsource(states.Connecting._on_event))
+        self.assertIn("events.Disconnected", inspect.getsource(LinuxNetworkManager.stop))
+        error_down = inspect.getsource(states.Error._on_event)
+        self.assertIn("return Disconnected(", error_down[error_down.index("events.Down"):][:200])
+        self.assertFalse(states.Disconnected.notify_early)  # subscribers hear of it after its tasks
+        source = inspect.getsource(states.Disconnected.run_tasks)
+        for step in ("self.context.connection.remove_persistence()", "self.context.kill_switch.disable()",
+                     "self.context.split_tunneling.clear_config()"):
+            self.assertIn(step, source)
 
 
 if __name__ == "__main__":

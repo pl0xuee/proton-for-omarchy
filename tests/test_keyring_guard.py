@@ -69,11 +69,73 @@ class KeyringGuardTests(unittest.TestCase):
         self.safe.set_password("Proton", "session", mine)
         self.assertEqual(self.safe.get_password("Proton", "session"), mine)
 
-    def test_entry_written_by_1_1_11_is_moved_out_of_the_shared_namespace(self):
-        self.inner.set_password("Proton", "session", keyring_guard.encode(json.dumps(SESSION)))
+    def test_entry_written_by_1_1_11_is_copied_out_of_the_shared_namespace(self):
+        leftover = keyring_guard.encode(json.dumps(SESSION))
+        self.inner.set_password("Proton", "session", leftover)
         self.assertEqual(json.loads(self.safe.get_password("Proton", "session")), SESSION)
-        self.assertNotIn(("Proton", "session"), self.inner.items)
         self.assertTrue(self.inner.items[(OWN, "session")].startswith(PREFIX))
+        # The shared slot is never deleted from (Proton's reader drops it itself).
+        self.assertEqual(self.inner.items[("Proton", "session")], leftover)
+        self.assertEqual(json.loads(self.safe.get_password("Proton", "session")), SESSION)
+
+    def test_a_session_written_to_the_shared_slot_during_the_copy_is_kept(self):
+        leftover = keyring_guard.encode(json.dumps(SESSION))
+        current = json.dumps(dict(SESSION, UID="app-uid", RefreshToken="fresh"))
+        inner = self.inner
+
+        class Racing(PasswordlessKeyring):
+            def set_password(self, service, username, password):
+                if service == OWN:  # the Proton app signs in meanwhile
+                    inner.set_password("Proton", username, current)
+                inner.set_password(service, username, password)
+
+            def get_password(self, service, username):
+                return inner.get_password(service, username)
+
+            def delete_password(self, service, username):
+                inner.delete_password(service, username)
+
+        inner.set_password("Proton", "session", leftover)
+        safe = SafeBackend(Racing())
+        self.assertEqual(json.loads(safe.get_password("Proton", "session")), SESSION)
+        self.assertEqual(inner.items[("Proton", "session")], current)  # the app's, intact
+        with self.subTest("a failing keyring"):
+            class Failing(Racing):
+                def delete_password(self, service, username):
+                    raise RuntimeError("refused")
+
+            inner.items.clear()
+            inner.set_password("Proton", "session", leftover)
+            self.assertEqual(json.loads(SafeBackend(Failing()).get_password("Proton", "session")), SESSION)
+            self.assertEqual(inner.items[("Proton", "session")], current)
+
+    def test_a_copied_1_1_11_entry_is_not_taken_again_after_signing_out(self):
+        leftover = keyring_guard.encode(json.dumps(SESSION))
+        self.inner.set_password("Proton", "session", leftover)
+        self.assertIsNotNone(self.safe.get_password("Proton", "session"))
+        self.safe.delete_password("Proton", "session")  # Proton's logout
+        self.assertIsNone(self.safe.get_password("Proton", "session"))
+        self.assertNotIn((OWN, "session"), self.inner.items)
+        self.assertEqual(self.inner.items[("Proton", "session")], leftover)
+        self.safe.set_password("Proton", "session", json.dumps({"new": 1}))  # signing in again
+        self.assertEqual(json.loads(self.safe.get_password("Proton", "session")), {"new": 1})
+        with self.subTest("another 1.1.11 entry"):
+            self.safe.delete_password("Proton", "session")
+            other = keyring_guard.encode(json.dumps(dict(SESSION, UID="other")))
+            self.inner.set_password("Proton", "session", other)
+            self.assertEqual(json.loads(self.safe.get_password("Proton", "session"))["UID"], "other")
+
+    def test_signing_out_leaves_no_note_once_the_1_1_11_entry_is_gone(self):
+        leftover = keyring_guard.encode(json.dumps(SESSION))
+        self.inner.set_password("Proton", "session", leftover)
+        self.safe.get_password("Proton", "session")
+        self.safe.delete_password("Proton", "session")
+        self.assertIn((keyring_guard.COPIED, "session"), self.inner.items)  # still there: kept
+        self.inner.set_password("Proton", "session", json.dumps(dict(SESSION, UID="app-uid")))  # the app's now
+        self.safe.set_password("Proton", "session", json.dumps({"new": 1}))
+        self.safe.delete_password("Proton", "session")
+        self.assertEqual([k for k in self.inner.items if k[0] != "Proton"], [])
+        self.assertEqual(self.inner.items[("Proton", "session")], json.dumps(dict(SESSION, UID="app-uid")))
 
     def test_unreadable_shared_entry_is_never_touched(self):
         self.inner.set_password("Proton", "session", "")  # gnome-keyring already lost it
@@ -97,6 +159,54 @@ class KeyringGuardTests(unittest.TestCase):
         self.inner.set_password(OWN, "session", keyring_guard.TOMBSTONE)
         self.assertIsNone(self.safe.get_password("Proton", "session"))
         self.assertNotIn((OWN, "session"), self.inner.items)
+
+    def test_a_1_1_11_entry_is_never_copied_where_it_could_be_copied_again(self):
+        leftover = keyring_guard.encode(json.dumps(SESSION))
+        inner = self.inner
+
+        class Flaky(PasswordlessKeyring):
+            def __init__(self, fails):
+                self.fails = fails
+
+            def set_password(self, service, username, password):
+                if ("set", service) in self.fails:
+                    raise RuntimeError("refused")
+                inner.set_password(service, username, password)
+
+            def get_password(self, service, username):
+                if ("get", service) in self.fails:
+                    raise RuntimeError("refused")
+                return inner.get_password(service, username)
+
+            def delete_password(self, service, username):
+                inner.delete_password(service, username)
+
+        for fails, first in (({("set", keyring_guard.COPIED)}, None),
+                             ({("get", keyring_guard.COPIED)}, None),
+                             ({("set", OWN)}, SESSION)):  # stopped after the note
+            with self.subTest(fails=sorted(fails)):
+                inner.items.clear()
+                inner.set_password("Proton", "session", leftover)
+                got = SafeBackend(Flaky(fails)).get_password("Proton", "session")
+                self.assertEqual(None if got is None else json.loads(got), first)
+                self.assertNotIn((OWN, "session"), inner.items)
+                # Next time, working: a note of it means it is not taken again.
+                again = SafeBackend(Flaky(set())).get_password("Proton", "session")
+                if (("set", keyring_guard.COPIED)) in fails or ("get", keyring_guard.COPIED) in fails:
+                    self.assertEqual(json.loads(again), SESSION)  # never copied: copied now
+                else:
+                    self.assertIsNone(again)
+                self.assertEqual(inner.items[("Proton", "session")], leftover)
+
+    def test_a_1_1_12_sign_out_stays_a_sign_out_over_a_1_1_11_entry(self):
+        leftover = keyring_guard.encode(json.dumps(SESSION))
+        self.inner.set_password("Proton", "session", leftover)
+        self.inner.set_password(OWN, "session", keyring_guard.TOMBSTONE)
+        self.assertIsNone(self.safe.get_password("Proton", "session"))
+        self.assertNotIn((OWN, "session"), self.inner.items)
+        self.assertIsNone(self.safe.get_password("Proton", "session"))  # never copied after
+        self.assertNotIn((OWN, "session"), self.inner.items)
+        self.assertEqual(self.inner.items[("Proton", "session")], leftover)
 
     def test_other_services_pass_through(self):
         self.safe.set_password("other-app", "x", "a\\nb")

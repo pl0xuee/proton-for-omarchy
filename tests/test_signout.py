@@ -3634,6 +3634,191 @@ class SignOutTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(path))
         self.assertEqual(leftovers(), [])
 
+    def test_a_write_to_a_record_taken_out_outlasts_an_older_one_in_place(self):
+        # A removal takes out another client's record. That client then puts a
+        # complete record at the path and writes on into the one it opened before
+        # (now aside): the write aside is the newer, and is never discarded for
+        # the older complete record in place, live or at the next start. Once the
+        # path is written after it, it is superseded.
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+        aside = lambda: [os.path.join(self.record_dir, n) for n in leftovers() if n.endswith(".tmp")]
+
+        def put_at_path(data, when):
+            new = path + ".client"
+            with open(new, "wb") as fh:
+                fh.write(data)
+            os.utime(new, (when, when))
+            os.rename(new, path)
+
+        def recover():
+            dead = self.dead_pid()
+            for name in leftovers():
+                parts = name.split(".")
+                parts[-3] = str(dead)
+                os.rename(os.path.join(self.record_dir, name), os.path.join(self.record_dir, ".".join(parts)))
+            proton_client._recover_side_records(path)
+
+        for when in ("live", "at the next start"):
+            with self.subTest(when=when):
+                for name in leftovers():
+                    os.unlink(os.path.join(self.record_dir, name))
+                self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+                opened = open(path, "r+b")
+                self.addCleanup(opened.close)
+
+                def write_on():
+                    put_at_path(b'{"connection_id": "older"}', time.time() - 10)
+                    opened.seek(0)
+                    opened.truncate()
+                    opened.write(b'{"connection_id": "newest"}')
+                    opened.flush()
+
+                def not_mine(data, mtime):
+                    write_on()
+                    return False
+                if when == "live":
+                    with mock.patch.object(proton_client, "COMPLETE_WAIT", 0.0):
+                        self.assertFalse(proton_client._take_out_record(path, not_mine))
+                else:
+                    self.stopped_midway(path, proton_client._take_out_record)
+                    write_on()
+                recover()
+                kept = aside()
+                self.assertEqual(len(kept), 1)
+                with open(kept[0], "rb") as fh:
+                    self.assertEqual(fh.read(), b'{"connection_id": "newest"}')
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), b'{"connection_id": "older"}')
+                # Written at the path after it: superseded, and the path stays.
+                put_at_path(b'{"connection_id": "later"}', time.time() + 10)
+                proton_client._recover_side_records(path)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), b'{"connection_id": "later"}')
+                self.assertEqual(leftovers(), [])
+                opened.close()
+
+    def test_a_newer_write_set_aside_is_superseded_only_by_a_later_one_in_place(self):
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        side = path + ".1.aaaaaaaaaaaaaaaa.tmp"
+        for case in ("in place is older", "in place at the same moment", "in place is later"):
+            with self.subTest(case=case):
+                with open(path, "wb") as fh:
+                    fh.write(b'{"connection_id": "displaced"}')
+                displaced = proton_client._file_identity(path)
+                with open(side, "wb") as fh:
+                    fh.write(b'{"connection_id": "newer"}')
+                now = time.time()
+                os.utime(side, (now, now))
+                newer = proton_client._file_identity(side)
+                new = path + ".client"
+                with open(new, "wb") as fh:
+                    fh.write(b'{"connection_id": "in place"}')
+                at = {"in place is older": now - 10, "in place at the same moment": now,
+                      "in place is later": now + 10}[case]
+                os.utime(new, ns=(int(at * 1e9) if case != "in place at the same moment" else os.lstat(side).st_mtime_ns,) * 2)
+                os.rename(new, path)
+                superseded = proton_client._put_newer_back(side, path, displaced, newer)
+                self.assertEqual(superseded, case == "in place is later")
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), b'{"connection_id": "in place"}')  # never moved
+                with open(side, "rb") as fh:
+                    self.assertEqual(fh.read(), b'{"connection_id": "newer"}')
+                os.unlink(side)
+
+    def test_a_write_into_the_displaced_record_outlasts_an_earlier_one_in_place(self):
+        # The plugin's record goes in; a client writes the path in place, then
+        # writes on into the record it displaced (through a file it opened before):
+        # that write is the newest, and is never discarded for the earlier one in
+        # place, however the displaced record came to be identified.
+        import hashlib
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        side = path + ".1.aaaaaaaaaaaaaaaa.tmp"
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+
+        def in_place(target, data, when):
+            with open(target, "r+b") as fh:
+                fh.seek(0)
+                fh.truncate()
+                fh.write(data)
+            os.utime(target, ns=(int(when * 1e9),) * 2)
+
+        def clear():
+            for name in leftovers() + [os.path.basename(path)]:
+                if os.path.lexists(os.path.join(self.record_dir, name)):
+                    os.unlink(os.path.join(self.record_dir, name))
+
+        now = time.time()
+        for variant in ("undecided", "committed"):
+            with self.subTest(at="the next start", variant=variant):
+                clear()
+                with open(side, "wb") as fh:
+                    fh.write(b'{"connection_id": "displaced"}')
+                os.utime(side, ns=(int((now - 100) * 1e9),) * 2)
+                decided = proton_client._file_identity(side)
+                with open(path, "wb") as fh:
+                    fh.write(b'{"w": "mine"}')
+                os.utime(path, ns=(int((now - 50) * 1e9),) * 2)
+                entry = dict({"kind": "swap", "sha256": hashlib.sha256(b'{"w": "mine"}').hexdigest()},
+                             **proton_client._file_identity(path))
+                if variant == "committed":
+                    entry = dict(entry, committed=True, decided=decided)
+                in_place(path, b'{"connection_id": "earlier"}', now - 10)
+                in_place(side, b'{"connection_id": "newest"}', now - 5)
+                proton_client._recover_one(path, side, entry)
+                with open(side, "rb") as fh:
+                    self.assertEqual(fh.read(), b'{"connection_id": "newest"}')
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), b'{"connection_id": "earlier"}')
+        for decision in (True, False):
+            with self.subTest(at="the step", replaceable=decision):
+                clear()
+                with open(path, "wb") as fh:
+                    fh.write(b'{"connection_id": "displaced"}')
+                os.utime(path, ns=(int((now - 100) * 1e9),) * 2)
+                opened = open(path, "r+b")
+                self.addCleanup(opened.close)
+
+                def write_both():
+                    in_place(path, b'{"connection_id": "earlier"}', time.time() - 10)
+                    opened.seek(0)
+                    opened.truncate()
+                    opened.write(b'{"connection_id": "newest"}')
+                    opened.flush()
+                real_exchange = proton_client._exchange
+                calls = []
+
+                def exchange(a, b):
+                    real_exchange(a, b)
+                    calls.append(1)
+                    if len(calls) == 1 and not decision:
+                        write_both()  # before the displaced record is identified
+                with mock.patch.object(proton_client, "_exchange", exchange):
+                    proton_client._swap_in_record(
+                        path, b'{"w": "mine"}', lambda d, m: (write_both(), True)[1] if decision else False)
+                kept = [os.path.join(self.record_dir, n) for n in leftovers() if n.endswith(".tmp")]
+                self.assertEqual(len(kept), 1)
+                with open(kept[0], "rb") as fh:
+                    self.assertEqual(fh.read(), b'{"connection_id": "newest"}')
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), b'{"connection_id": "earlier"}')
+                opened.close()
+        with self.subTest(at="the newer record put in"):
+            clear()
+            with open(side, "wb") as fh:
+                fh.write(b'{"connection_id": "displaced, written on"}')
+            os.utime(side, ns=(int((now - 5) * 1e9),) * 2)
+            displaced = proton_client._file_identity(side)
+            with open(path, "wb") as fh:
+                fh.write(b'{"connection_id": "newer"}')
+            os.utime(path, ns=(int((now - 10) * 1e9),) * 2)
+            newer = proton_client._file_identity(path)
+            self.assertFalse(proton_client._newer_put_in(side, path, displaced, newer))
+            os.utime(path, ns=(int((now + 10) * 1e9),) * 2)
+            self.assertTrue(proton_client._newer_put_in(side, path, displaced, newer))
+
     def test_a_removal_takes_out_only_a_record_file(self):
         import threading
         path = os.path.join(self.record_dir, "connection_persistence.json")

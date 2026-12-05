@@ -1572,6 +1572,21 @@ def _superseded_at(path: str, wait: float = 0.0) -> bool:
         time.sleep(0.05)
 
 
+def _superseded_after(path: str, side: str, wait: float = 0.0) -> bool:
+    """Whether what is at `path` supersedes the record set aside at `side`: a
+    removal, or a complete record written after it. A client writing on into the
+    one set aside (through a file it opened before it was moved) makes that one
+    the newer: it stays, however complete the older record in place. Looked at
+    again for up to `wait` seconds while not."""
+    deadline = time.monotonic() + wait
+    while True:
+        if _gone(path) or (_complete_record(path) and _written_after(path, side)):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
 def _settled_record(path: str, wait: float = 0.0) -> bool:
     """Whether a record set aside may go back where it was, undoing the plugin's
     own step: once it is complete, or once it is not being written (unchanged
@@ -1625,7 +1640,8 @@ def _put_newer_back(side: str, path: str, displaced, newer, reader: int | None =
     if not at_path:
         # Removed since (it stays removed) or written since (newer still): the
         # newer record is superseded. Only its access changed: both stay.
-        return _gone(path) or (_written_since(path, displaced, reader) is True and _superseded_at(path))
+        return _gone(path) or (_written_since(path, displaced, reader) is True
+                               and _superseded_after(path, side))
     if not _complete_record(side):
         return False  # not yet whole (or unreadable): never put over a complete record
     _exchange(side, path)
@@ -1644,8 +1660,11 @@ def _newer_put_in(side: str, path: str, displaced: dict, newer: dict, reader: in
     if same is None:
         return False
     if same:
+        # Identified only once moved aside: a write into it before then, through a
+        # file a client opened before, is part of it, so the path is checked to be
+        # the later write.
         return (not _access_only(newer, staged) or _written_since(path, newer, reader) is True) \
-            and _superseded_at(path)
+            and _superseded_after(path, side)
     if not _complete_record(side):
         # Not yet whole: aside until it is (never over a complete record), unless
         # the path is written again since, whole, or removed.
@@ -1987,7 +2006,8 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
             # Superseded only by a removal, or a write (its bytes, or a whole file);
             # a record whose access alone was changed keeps the displaced one aside.
             if _gone(path) or (_written_since(path, staged, reader) is True
-                               and _same_file(side, displaced) is True and _complete_record(path)):
+                               and _same_file(side, displaced) is True and _complete_record(path)
+                               and _written_after(path, side)):
                 holds = "disposable"
             return False
         if not _settled_record(side, COMPLETE_WAIT + 0.1):
@@ -2088,8 +2108,8 @@ def _take_out_record_once(path: str, may_remove) -> bool:
         # A newer record took the path: noted first, so a removal of it later
         # leaves the older one removed too.
         _write_journal(journal, {"kind": "take", "newer": True})
-        if _superseded_at(path, COMPLETE_WAIT):
-            holds = "disposable"  # whole, or removed since: the older one goes
+        if _superseded_after(path, side, COMPLETE_WAIT):
+            holds = "disposable"  # whole and later, or removed since: the older one goes
         return False
     finally:
         if holds == "disposable":
@@ -2168,12 +2188,12 @@ def _recover_one(path: str, side: str, entry: dict) -> None:
             except FileExistsError:
                 pass
             _write_journal(_journal_path(side), dict(entry, newer=True))
-        # A newer record took the path: it supersedes this one once whole, or
-        # once removed (it stays removed).
-        if _superseded_at(path):
+        # A newer record took the path: it supersedes this one once whole (and
+        # written after it), or once removed (it stays removed).
+        if _superseded_after(path, side):
             _unlink_quietly(side)
         else:
-            log.warning("kept a connection record aside: the one in place is not yet complete")
+            log.warning("kept a connection record aside: the one in place is not a complete later record")
         return
     if kind != "swap" or not isinstance(entry.get("sha256"), str):
         return
@@ -2223,12 +2243,13 @@ def _recover_one(path: str, side: str, entry: dict) -> None:
             return
         if not in_place:
             # Written at the path (content or access) since the plugin's record
-            # went in: it stays as it is; the displaced record goes once it is
-            # known to be just that and the path was written, not only its access
-            # changed.
-            aside = _same_file(side, displaced)  # written on since (False): superseded by a later write
+            # went in: it stays as it is; the displaced record goes once the path
+            # was written after it, not only its access changed. Untouched since it
+            # was identified is not enough: it may have been identified only now,
+            # a write through a file a client opened before included.
+            aside = _same_file(side, displaced)
             if _written_since(path, entry) is True and _complete_record(path) \
-                    and (aside is True or (aside is False and _written_after(path, side))):
+                    and aside is not None and _written_after(path, side):
                 _unlink_quietly(side)
             else:
                 log.warning("kept a connection record aside: the one in place is not yet a complete newer record")

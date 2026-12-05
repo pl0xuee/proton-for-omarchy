@@ -517,7 +517,10 @@ class _SharedProtections:
         except OSError:
             return ("partial", None, None)
         try:
-            with open(path, "rb") as fh:
+            fd = _open_regular(path) if stat.S_ISREG(before.st_mode) else None
+            if fd is None:
+                raise ValueError("not a record file")  # never waited on: a FIFO, a device
+            with os.fdopen(fd, "rb") as fh:
                 data = json.loads(fh.read(RECORD_MAX_BYTES).decode("utf-8"))
             after = os.stat(path)
             current = data.get("connection_id") if isinstance(data, dict) else None
@@ -1179,12 +1182,35 @@ def _read_owned_id() -> str:
     return value if isinstance(value, str) and 0 < len(value) <= 64 else ""
 
 
+def _open_regular(path: str, follow: bool = True) -> int | None:
+    """`path` opened for reading only if it is a regular file, never waiting on
+    what is there (a FIFO, a device): None otherwise."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if follow else os.O_NOFOLLOW)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
 def _read_record_file(path: str) -> tuple | None:
     """The record file's bytes, written at (ns) and size, read with nothing
-    rewriting it meanwhile; None if it cannot be read like that."""
+    rewriting it meanwhile; None if it cannot be read like that (or is not a
+    regular file, or is larger than any record)."""
     try:
         before = os.stat(path)
-        with open(path, "rb") as fh:
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        fd = _open_regular(path)
+        if fd is None:
+            return None
+        with os.fdopen(fd, "rb") as fh:
             data = fh.read(RECORD_MAX_BYTES + 1)
         after = os.stat(path)
     except OSError:
@@ -1358,6 +1384,7 @@ SIDE_SUFFIX = ".tmp"
 JOURNAL_SUFFIX = ".journal"
 JOURNAL_NEW = ".new"
 RECOVERY_LOCK = "proton-for-omarchy-records.lock"
+IDENTITY_MAX = 1 << 20  # far above any record (RECORD_MAX_BYTES): a file larger is never read through
 JOURNAL_MAX = 4 << 20  # a journal holds up to three identities, extended attributes included
 LOCK_WAIT = 3.0  # seconds a record write or removal waits for another one
 COMPLETE_WAIT = 1.0  # seconds a removal waits for a record another client is writing
@@ -1403,9 +1430,11 @@ def _fd_identity(fd: int) -> dict | None:
     if not stat.S_ISREG(before.st_mode):
         return None
     digest, offset = hashlib.sha256(), 0
-    while chunk := os.pread(fd, 1 << 16, offset):
+    while offset <= IDENTITY_MAX and (chunk := os.pread(fd, 1 << 16, offset)):
         digest.update(chunk)
         offset += len(chunk)
+    if offset > IDENTITY_MAX:
+        return None  # larger than any record: never read through
     access = _fd_access(fd)
     after = os.fstat(fd)
     if (before.st_mtime_ns, before.st_size, before.st_ctime_ns) != (after.st_mtime_ns, after.st_size, after.st_ctime_ns):
@@ -1543,6 +1572,36 @@ def _superseded_at(path: str, wait: float = 0.0) -> bool:
         time.sleep(0.05)
 
 
+def _settled_record(path: str, wait: float = 0.0) -> bool:
+    """Whether a record set aside may go back where it was, undoing the plugin's
+    own step: once it is complete, or once it is not being written (unchanged
+    for over COMPLETE_WAIT: left broken, as by a client stopped midway, it goes
+    back exactly as it was). One a client is still writing stays aside: never
+    put over a complete record half-written. Looked at again for up to `wait`."""
+    deadline = time.monotonic() + wait
+    while True:
+        if _complete_record(path):
+            return True
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if stat.S_ISREG(st.st_mode) and time.time_ns() - st.st_mtime_ns > COMPLETE_WAIT * 1e9:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _written_after(path: str, side: str) -> bool:
+    """Whether the file at `path` was last written after `side` (a tie, which
+    cannot be told apart, is not: the record set aside stays)."""
+    try:
+        return os.lstat(path).st_mtime_ns > os.lstat(side).st_mtime_ns
+    except OSError:
+        return False
+
+
 def _access_only(newer, staged) -> bool:
     """Whether `newer` is the plugin's staged record with only its metadata
     changed (owner, group, mode, attributes, timestamp): no newer bytes."""
@@ -1587,6 +1646,11 @@ def _newer_put_in(side: str, path: str, displaced: dict, newer: dict, reader: in
     if same:
         return (not _access_only(newer, staged) or _written_since(path, newer, reader) is True) \
             and _superseded_at(path)
+    if not _complete_record(side):
+        # Not yet whole: aside until it is (never over a complete record), unless
+        # the path is written again since, whole, or removed.
+        return _gone(path) or (_written_since(path, newer, reader) is True and _complete_record(path)
+                               and _written_after(path, side))
     _exchange(side, path)
     return _same_file(side, newer, reader) is True and _superseded_at(path)
 
@@ -1608,13 +1672,8 @@ def _newer_now(side: str, path: str, journal: str, entry: dict, displaced, newer
     if not stat.S_ISREG(st.st_mode) or st.st_ino != newer.get("ino"):
         return newer
     in_place = _same_file(path, displaced)
-    if in_place is not True:
-        try:
-            later = in_place is False and os.lstat(path).st_mtime_ns >= st.st_mtime_ns
-        except OSError:
-            later = False
-        if not later:
-            return newer
+    if in_place is not True and not (in_place is False and _written_after(path, side)):
+        return newer
     current = _file_identity(side)
     if current is None:
         return newer
@@ -1712,6 +1771,55 @@ def _record_step(path: str, step) -> bool:
     finally:
         if lock >= 0:
             os.close(lock)
+            if _own_set_aside(path):
+                _retry_set_aside(path)
+
+
+RETRY_DELAYS = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)  # then every minute, while anything is still set aside
+_RETRYING: set = set()
+_RETRY_LOCK = threading.Lock()
+
+
+def _own_set_aside(path: str) -> bool:
+    groups = _set_aside_groups(path)
+    return bool(groups) and any(pid == os.getpid() for pid, _ in groups)
+
+
+def _retry_set_aside(path: str) -> None:
+    """What a step of this process left set aside (a record a client is still
+    writing, say, with the plugin's own in its place meanwhile) is put back by
+    itself as soon as it can be, under the same lock as every step, not only at
+    this process's next record step."""
+    with _RETRY_LOCK:
+        if path in _RETRYING:
+            return
+        _RETRYING.add(path)
+
+    def run():
+        try:
+            tries = 0
+            while True:
+                time.sleep(RETRY_DELAYS[min(tries, len(RETRY_DELAYS) - 1)])
+                tries += 1
+                if not _own_set_aside(path):
+                    return
+                lock = _lock_records(LOCK_WAIT)
+                if lock is None:
+                    continue
+                if lock < 0:
+                    return
+                try:
+                    _recover_side_records_locked(path, own=True)
+                except OSError as exc:
+                    log.warning("could not put back a set-aside record: %s", type(exc).__name__)
+                finally:
+                    os.close(lock)
+        except Exception:  # noqa: BLE001 - never takes the backend down; the next step tries again
+            log.warning("stopped putting back a set-aside record")
+        finally:
+            with _RETRY_LOCK:
+                _RETRYING.discard(path)
+    threading.Thread(target=run, name="record-put-back", daemon=True).start()
 
 
 def _lock_records(wait: float) -> int | None:
@@ -1882,6 +1990,11 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
                                and _same_file(side, displaced) is True and _complete_record(path)):
                 holds = "disposable"
             return False
+        if not _settled_record(side, COMPLETE_WAIT + 0.1):
+            # A client mid-write: never put over a complete record half-written.
+            # It stays aside, with its journal, and goes back once it is whole.
+            log.warning("kept a connection record aside until it is complete")
+            return False
         try:
             _exchange(side, path)  # not the plugin's to replace: back it goes
         except FileNotFoundError:
@@ -2007,10 +2120,9 @@ def _recover_one(path: str, side: str, entry: dict) -> None:
     journal = _journal_path(side)
     if entry.get("committed") is True:
         decided = entry.get("decided")
-        if decided is None:
-            _unlink_quietly(side)  # decided (a journal from before decisions were bound)
-            return
-        same = _same_file(side, decided)
+        # A journal from before decisions were bound to a file: whether it was
+        # written after the decision cannot be told, so whose it is is checked again.
+        same = _same_file(side, decided) if decided is not None else False
         if same is True:
             _unlink_quietly(side)  # decided: the plugin's to replace or remove, still just that
             return
@@ -2034,7 +2146,8 @@ def _recover_one(path: str, side: str, entry: dict) -> None:
             # or a removal, supersedes it); then it is undecided again, as a
             # record the plugin's displaced: put back as any other.
             if not _complete_record(side):
-                if _gone(path) or (_written_since(path, entry) is True and _complete_record(path)):
+                if _gone(path) or (_written_since(path, entry) is True and _complete_record(path)
+                                   and _written_after(path, side)):
                     _unlink_quietly(side)
                 else:
                     log.warning("kept a connection record aside, written after the plugin's went in")
@@ -2113,12 +2226,16 @@ def _recover_one(path: str, side: str, entry: dict) -> None:
             # went in: it stays as it is; the displaced record goes once it is
             # known to be just that and the path was written, not only its access
             # changed.
-            if _written_since(path, entry) is True and _same_file(side, displaced) is True \
-                    and _complete_record(path):
+            aside = _same_file(side, displaced)  # written on since (False): superseded by a later write
+            if _written_since(path, entry) is True and _complete_record(path) \
+                    and (aside is True or (aside is False and _written_after(path, side))):
                 _unlink_quietly(side)
             else:
                 log.warning("kept a connection record aside: the one in place is not yet a complete newer record")
             return
+        if not _settled_record(side):
+            log.warning("kept a connection record aside until it is complete")
+            return  # a client mid-write: back once it is whole (or left so)
         _exchange(side, path)  # swapped back in
     # `side` holds what the path held: the plugin's record untouched, or newer.
     if _whole(newer):

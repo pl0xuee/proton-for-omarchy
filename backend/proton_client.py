@@ -132,57 +132,73 @@ def _logout_this_session_only(api):
 # it, runs on this one NetworkManager device, so it shows a tunnel the process's
 # own connector does not know about (one the official app started later).
 TUNNEL_DEVICE = "proton0"
-SYS_NET = "/sys/class/net"
 
 
 PROC_SELF_NET_NS = "/proc/self/ns/net"
 # The host's network namespace has this fixed inode number on kernels that number
-# their initial namespaces (NET_NS_INIT_INO); on older ones it has none.
+# their initial namespaces (NET_NS_INIT_INO); on older ones it has none. No other
+# namespace can have it (theirs are numbered from 0xF0000000 up).
 HOST_NET_NAMESPACE = f"net:[{0xEFFFFFF9}]"
+NM_BUS_NAME = "org.freedesktop.NetworkManager"
+NM_DEVICE_INTERFACE = "org.freedesktop.NetworkManager.Device"
+NM_ANSWER_MS = 2000
 
 
 def _host_network_in_view() -> bool:
-    """Whether /sys/class/net shows the host's network devices: it shows those of
-    this process's network namespace, while NetworkManager, reached over the
-    system bus, is the host's whatever namespace a process is in. Proven by the
-    host's fixed namespace number, or, on a kernel without one, by sharing the
-    namespace of this user's session (its oldest process in view) from the host's
-    own process namespace. Anything else is unproven."""
+    """Whether this process is in the host's own network namespace, where Proton's
+    devices are (NetworkManager, reached over the system bus, is the host's
+    whatever namespace a process is in). Proven only by the host's fixed namespace
+    number: sharing a namespace with other processes, this user's session
+    included, never shows it is the host's."""
     try:
-        mine = os.readlink(PROC_SELF_NET_NS)
+        return os.readlink(PROC_SELF_NET_NS) == HOST_NET_NAMESPACE
     except OSError:
         return False
-    if mine == HOST_NET_NAMESPACE:
-        return True
-    if _host_processes_out_of_view():
-        return False
-    uid, me = os.getuid(), os.getpid()
+
+
+def _interface_names() -> list[str] | None:
+    """The network devices of this process's own namespace, from the kernel itself
+    (not /sys/class/net, which shows the namespace of whoever mounted it)."""
+    import socket  # noqa: PLC0415
     try:
-        pids = sorted(int(name) for name in os.listdir(PROC) if name.isdigit())
+        return [name for _, name in socket.if_nameindex()]
     except OSError:
-        return False
-    for pid in pids:
-        if pid == me:
-            continue
-        try:
-            if os.stat(os.path.join(PROC, str(pid))).st_uid != uid:
-                continue
-            session = os.readlink(os.path.join(PROC, str(pid), "ns", "net"))
-        except OSError:
-            continue  # gone, or not readable (systemd --user is not dumpable)
-        return session == mine
-    return False
+        return None
+
+
+def _nm_device_names() -> list[str] | None:
+    """The devices NetworkManager has, which is where Proton puts its tunnel and
+    protections, asked over the system bus (read-only). None when it cannot be
+    asked or does not answer in time."""
+    try:
+        from gi.repository import Gio, GLib  # noqa: PLC0415 - Proton's library needs it too
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        reply = bus.call_sync(NM_BUS_NAME, "/org/freedesktop", "org.freedesktop.DBus.ObjectManager",
+                              "GetManagedObjects", None, GLib.VariantType("(a{oa{sa{sv}}})"),
+                              Gio.DBusCallFlags.NO_AUTO_START, NM_ANSWER_MS, None)
+        names = []
+        for interfaces in reply.unpack()[0].values():
+            device = interfaces.get(NM_DEVICE_INTERFACE)
+            if device is not None:
+                name = device.get("Interface")
+                if not isinstance(name, str):
+                    return None  # a device whose name cannot be read: the list is incomplete
+                names.append(name)
+        return names
+    except Exception:  # noqa: BLE001 - no bus, no NetworkManager, no answer
+        return None
 
 
 def _net_devices() -> list[str] | None:
-    """The host's network device names, or None when they cannot be told (not in
-    view from here, no sysfs, a read error): then any of them may be there."""
-    if not _host_network_in_view():
-        return None
-    try:
-        return os.listdir(SYS_NET)
-    except OSError:
-        return None
+    """The host's network device names, or None when they cannot be told: then
+    any of them may be there. In the host's own namespace the kernel lists them;
+    anywhere else (a sandbox, a container, or a kernel that does not number the
+    host's namespace) only NetworkManager can say."""
+    if _host_network_in_view():
+        names = _interface_names()
+        if names is not None:
+            return names
+    return _nm_device_names()
 
 
 def _tunnel_device_up() -> bool:
@@ -1114,7 +1130,10 @@ class _LoginTunnelGuard:
     connector reports Disconnected: after a cancel mid set-up, Proton's tear-down
     finishes in a queued event after the connect itself has returned."""
 
-    def __init__(self, states_module) -> None:
+    def __init__(self, states_module, tunnel_only: bool = False) -> None:
+        # A connect from the panel: the user's own action, so only a tunnel (one
+        # nothing on record names) stops it, not another client merely running.
+        self.tunnel_only = tunnel_only
         self.tripped = False
         self.activated = False
         self.started = False   # the connector reported Connecting for this connect
@@ -1137,7 +1156,9 @@ class _LoginTunnelGuard:
             return self.tripped
         if self._activation is not None:
             return False  # NetworkManager is still answering: proton0 may be this connection's
-        if _another_client_active():
+        if self.tunnel_only:
+            self.tripped = _tunnel_device_up()
+        elif _another_client_active():
             self.tripped = True
         elif not self.own_protections and self.unverified is not None and self.unverified():
             # Protections that appeared since connect at login checked (another
@@ -3547,18 +3568,28 @@ class ProtonClient:
             raise ProtocolError("timeout", "Proton's servers did not answer in time") from exc
         except Exception as exc:  # noqa: BLE001
             raise ProtocolError("connect_failed", _error_text(exc)) from exc
+        # ... and once more after fetching the certificate, which can take a while.
         if wait_for_network:
-            self._require_no_tunnel()  # and once more after fetching the certificate
-        # Connect at login: the connector's own set-up (settings, kill switch,
-        # reachability, the NetworkManager profile) still takes a moment, so the
-        # guard checks again, for proton0 and for another running Proton client, at
-        # the steps that would touch what another client set up, the activation last.
+            self._require_no_tunnel()
+        else:
+            self._require_no_unknown_tunnel()
+        # The connector's own set-up (settings, kill switch, reachability, the
+        # NetworkManager profile) still takes a moment, so the guard checks again at
+        # the steps that would touch what another client set up, the activation
+        # last. Connect at login looks for proton0 and for another running Proton
+        # client; the panel, starting from no connection the connector knows, for a
+        # tunnel that came up meanwhile (another Linux user's, say).
         self._release_login_guard()
-        guard = _LoginTunnelGuard(self.mods.get("states")) if wait_for_network else None
-        if guard is not None:
+        guard = None
+        if wait_for_network:
+            guard = _LoginTunnelGuard(self.mods.get("states"))
+        elif not self.connector.is_connection_active:
+            guard = _LoginTunnelGuard(self.mods.get("states"), tunnel_only=True)
+        if guard is not None and wait_for_network:
             shared = getattr(self, "protections", None)
             if shared is not None:
                 guard.unverified = lambda: shared._protections_owner() in ("client", "unknown")
+        if guard is not None:
             guard.install(self.connector)
             self._login_guard = guard
         # Connecting from the panel while following another client's connection
@@ -3640,7 +3671,10 @@ class ProtonClient:
         if self.connector.is_connection_active:
             return
         names = _net_devices()
-        if names is not None and TUNNEL_DEVICE in names:
+        if names is None:
+            raise ProtocolError("tunnel_unknown",
+                                "Can't tell whether another Proton VPN tunnel is up, so connecting could take it over")
+        if TUNNEL_DEVICE in names:
             raise ProtocolError("already_connected",
                                 "Another Proton VPN tunnel is up: disconnect it where it was started")
 

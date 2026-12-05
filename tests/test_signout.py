@@ -245,8 +245,11 @@ class SignOutTests(unittest.TestCase):
         os.environ["XDG_RUNTIME_DIR"] = self.tmp.name
         self.sys_net = os.path.join(self.tmp.name, "net")  # stands in for /sys/class/net
         os.makedirs(self.sys_net)
-        self._sys_net = getattr(proton_client, "SYS_NET", None)
-        proton_client.SYS_NET = self.sys_net
+        # The kernel's list of this namespace's devices, and NetworkManager's
+        # (not reachable unless a test says so).
+        self._devices = (proton_client._interface_names, proton_client._nm_device_names)
+        proton_client._interface_names = self.interface_names
+        proton_client._nm_device_names = lambda: None
         SYS_NET_FOR_TESTS[0] = self.sys_net
         self.proc = os.path.join(self.tmp.name, "proc")  # stands in for /proc
         os.makedirs(self.proc)
@@ -289,8 +292,7 @@ class SignOutTests(unittest.TestCase):
     def tearDown(self):
         if self._retry is not None:
             proton_client._retry_set_aside = self._retry
-        if self._sys_net is not None:
-            proton_client.SYS_NET = self._sys_net
+        proton_client._interface_names, proton_client._nm_device_names = self._devices
         if self._proc is not None:
             proton_client.PROC = self._proc
         if self._mounts is not None:
@@ -304,6 +306,12 @@ class SignOutTests(unittest.TestCase):
         else:
             os.environ["XDG_RUNTIME_DIR"] = self._runtime
         self.tmp.cleanup()
+
+    def interface_names(self):
+        try:
+            return os.listdir(self.sys_net)
+        except OSError:
+            return None
 
     def up(self, connection_id, ours):
         self.connector.current_connection, self.connector.is_connection_active = tunnel(connection_id), True
@@ -392,7 +400,15 @@ class SignOutTests(unittest.TestCase):
         self.client._require_no_unknown_tunnel()  # nothing up
         os.unlink(self.net_ns)
         os.symlink("net:[4026532755]", self.net_ns)  # devices out of view: proton0 may be up, unseen
-        self.client._require_no_unknown_tunnel()  # NetworkManager is still the judge of what's up there
+        with self.assertRaises(ProtocolError) as caught:
+            self.client._require_no_unknown_tunnel()
+        self.assertEqual(caught.exception.code, "tunnel_unknown")
+        proton_client._nm_device_names = lambda: ["lo", "proton0"]  # NetworkManager can say
+        with self.assertRaises(ProtocolError) as caught:
+            self.client._require_no_unknown_tunnel()
+        self.assertEqual(caught.exception.code, "already_connected")
+        proton_client._nm_device_names = lambda: ["lo"]
+        self.client._require_no_unknown_tunnel()
 
     def test_signing_out_keeps_the_proton_apps_settings_file(self):
         asyncio.run(self.client.logout())
@@ -457,7 +473,7 @@ class SignOutTests(unittest.TestCase):
         self.assertEqual(connected, [])  # the official tunnel was never taken over
 
     def connect_at_login_with(self, app_connects_at, cancel_at=None, after_failed=False, fail_at=None,
-                              pending_activation=None, app_starts_at=None):
+                              pending_activation=None, app_starts_at=None, panel=False):
         """Runs a connect at login through the connector's whole set-up; the
         official app brings its tunnel up at the given step."""
         from unittest import mock
@@ -511,6 +527,8 @@ class SignOutTests(unittest.TestCase):
                 return None
 
             async def get_up_to_date_client_config(inner):
+                if app_connects_at == "certificate":  # while Proton's API answers
+                    self.app_tunnel_device_up()
                 return object()
 
             async def enable(inner):
@@ -531,7 +549,7 @@ class SignOutTests(unittest.TestCase):
         logical = SimpleNamespace(name="CH#1")
         target = {"targetType": "fastest", "features": []}
         async def run():
-            task = asyncio.ensure_future(self.client._connect(target, wait_for_network=True))
+            task = asyncio.ensure_future(self.client._connect(target, wait_for_network=not panel))
             if pending_activation is not None:
                 while "activation requested" not in seen:
                     await asyncio.sleep(0)
@@ -575,6 +593,31 @@ class SignOutTests(unittest.TestCase):
                 self.assertEqual(connector.state, 0)  # the plugin's connector is back to disconnected
                 self.assertFalse(connector.is_connection_active)
                 os.unlink(os.path.join(self.sys_net, "proton0"))
+
+    def test_a_panel_connect_stands_down_for_a_tunnel_that_comes_up_before_its_own(self):
+        # Another Linux user's (or root's) client brings proton0 up while the panel's
+        # connect fetches the certificate or while Proton sets it up: the panel's
+        # connect never asks NetworkManager to activate over it, nor turns the
+        # host-wide kill switch on for it.
+        for step in ("certificate", "settings", "reachability", "profile"):
+            with self.subTest(app_connects_during=step):
+                result, log, connector = self.connect_at_login_with(step, panel=True)
+                self.assertIsInstance(result, ProtocolError)
+                self.assertEqual(result.code, "already_connected")
+                self.assertNotIn("activated on proton0", log)
+                kill_switch = [e for e in log if "kill switch" in e or "ipv6" in e]
+                self.assertEqual(kill_switch, [] if step in ("certificate", "settings") else ["kill switch on"])
+                if step == "certificate":  # Proton's connector is never even asked
+                    self.assertFalse(self.client._connect_started)
+                self.assertNotIn("shared record written", log)
+                self.assertNotIn("shared record removed", log)
+                self.assertEqual(connector.state, 0)
+                self.assertIsNone(self.client._login_guard)
+                os.unlink(os.path.join(self.sys_net, "proton0"))
+        # The Proton app merely running doesn't stop the user's own connect.
+        result, log, connector = self.connect_at_login_with(None, app_starts_at="settings", panel=True)
+        self.assertEqual(result, {"server": "CH#1"})
+        self.assertIn("activated on proton0", log)
 
     def test_connect_at_login_never_turns_the_kill_switch_on_over_another_tunnel(self):
         result, log, connector = self.connect_at_login_with("settings")
@@ -1305,65 +1348,95 @@ class SignOutTests(unittest.TestCase):
         self.assertTrue(proton_client._other_client_running())
 
     def test_network_devices_out_of_view_may_be_there(self):
-        # /sys/class/net shows this process's network namespace, while NetworkManager
-        # is the host's: devices out of view, or no sysfs at all, may be there.
+        # The devices of this process's own network namespace are the host's (where
+        # NetworkManager puts Proton's) only in the host's namespace, proven by its
+        # fixed number. Anywhere else only NetworkManager can say; if it can't,
+        # any of them may be there.
         from unittest import mock
         self.assertEqual(proton_client.HOST_NET_NAMESPACE, "net:[4026531833]")
         self.assertFalse(proton_client._tunnel_device_up())
         self.assertFalse(proton_client._protections_in_place())
         self.assertFalse(proton_client._protections_unexplained(None))
-        os.unlink(self.net_ns)
-        os.symlink("net:[4026532755]", self.net_ns)  # a namespace of its own
-        self.assertTrue(proton_client._tunnel_device_up())
-        self.assertTrue(proton_client._protections_in_place())
-        self.assertTrue(proton_client._protections_unexplained(2))
-        # On a kernel that does not number the host's namespace, sharing the one of
-        # this user's session (its oldest readable process) proves it.
+        nm = []
+        proton_client._nm_device_names = lambda: list(nm) if nm is not None else None
+        open(os.path.join(self.sys_net, "proton0"), "w").close()  # in this namespace only
+        for link in ("net:[4026532755]", None):  # a namespace of its own; unreadable
+            with self.subTest(namespace=link):
+                os.unlink(self.net_ns)
+                if link is not None:
+                    os.symlink(link, self.net_ns)
+                else:
+                    os.symlink(os.path.join(self.tmp.name, "missing"), self.net_ns)
+                self.assertFalse(proton_client._host_network_in_view())
+                nm[:] = ["lo", "eno1"]  # NetworkManager's: no tunnel, no protections
+                self.assertFalse(proton_client._tunnel_device_up())
+                self.assertFalse(proton_client._protections_in_place())
+                nm[:] = ["lo", "proton0", "pvpnksintrf0"]
+                self.assertTrue(proton_client._tunnel_device_up())
+                self.assertTrue(proton_client._protections_unexplained(2))
+                proton_client._nm_device_names = lambda: None  # not reachable
+                self.assertTrue(proton_client._tunnel_device_up())
+                self.assertTrue(proton_client._protections_in_place())
+                proton_client._nm_device_names = lambda: list(nm)
+        # Sharing a namespace with this user's session never shows it is the host's.
         session = os.path.join(self.proc, "1500")
         os.makedirs(os.path.join(session, "ns"))
-        os.makedirs(os.path.join(self.proc, "1400", "ns"))  # not dumpable: link unreadable
-        real_stat, real_readlink = os.stat, os.readlink
+        os.symlink("net:[4026532755]", os.path.join(session, "ns", "net"))
+        os.unlink(self.net_ns)
+        os.symlink("net:[4026532755]", self.net_ns)
+        real_stat = os.stat
 
         def stat(path, *a, **k):
-            if path in (session, os.path.join(self.proc, "1400")):
+            if path == session:
                 result = list(real_stat(path))
                 result[4] = os.getuid()
                 return os.stat_result(result)
             return real_stat(path, *a, **k)
-
-        def readlink(path, *a, **k):
-            if path == os.path.join(self.proc, "1400", "ns", "net"):
-                raise PermissionError(path)
-            return real_readlink(path, *a, **k)
-        with mock.patch.object(proton_client.os, "stat", stat), \
-                mock.patch.object(proton_client.os, "readlink", readlink):
-            for theirs, in_view in (("net:[4026532755]", True), ("net:[4026531992]", False)):
-                with self.subTest(session=theirs):
-                    link = os.path.join(session, "ns", "net")
-                    if os.path.lexists(link):
-                        os.unlink(link)
-                    os.symlink(theirs, link)
-                    self.assertEqual(proton_client._host_network_in_view(), in_view)
-                    self.assertEqual(proton_client._tunnel_device_up(), not in_view)
-            # ... but only from the host's own process namespace.
-            os.unlink(self.pid_ns)
-            os.symlink("pid:[4026532756]", self.pid_ns)
-            os.unlink(os.path.join(session, "ns", "net"))
-            os.symlink("net:[4026532755]", os.path.join(session, "ns", "net"))
+        proton_client._nm_device_names = lambda: None
+        with mock.patch.object(proton_client.os, "stat", stat):
             self.assertFalse(proton_client._host_network_in_view())
-        os.unlink(self.pid_ns)
-        os.symlink("pid:[4026531836]", self.pid_ns)
+            self.assertTrue(proton_client._tunnel_device_up())
         shutil.rmtree(session)
-        shutil.rmtree(os.path.join(self.proc, "1400"))
-        self.assertFalse(proton_client._host_network_in_view())  # nobody's to compare with
         os.unlink(self.net_ns)
-        self.assertTrue(proton_client._tunnel_device_up())  # unreadable
         os.symlink("net:[4026531833]", self.net_ns)
-        # No sysfs, or an unreadable one: the devices may be there.
+        os.unlink(os.path.join(self.sys_net, "proton0"))
+        # In the host's namespace, a device list the kernel won't give is asked of
+        # NetworkManager, and is unknown if it can't say either.
         shutil.rmtree(self.sys_net)
         self.assertTrue(proton_client._tunnel_device_up())
         self.assertTrue(proton_client._protections_in_place())
+        proton_client._nm_device_names = lambda: ["lo"]
+        self.assertFalse(proton_client._tunnel_device_up())
         os.makedirs(self.sys_net)
+
+    def test_network_manager_is_asked_read_only_and_an_incomplete_answer_is_unknown(self):
+        from unittest import mock
+        proton_client._nm_device_names = self._devices[1]
+        calls = []
+
+        def objects(devices):
+            class Reply:
+                def unpack(self):
+                    return ({f"/org/freedesktop/NetworkManager/Devices/{n}": d for n, d in enumerate(devices)},)
+
+            class Bus:
+                def call_sync(self, *args):
+                    calls.append(args[:4])
+                    return Reply()
+            return Bus()
+        try:
+            from gi.repository import Gio
+        except Exception:  # noqa: BLE001
+            self.skipTest("PyGObject not installed")
+        nm = "org.freedesktop.NetworkManager.Device"
+        for devices, expected in (([{nm: {"Interface": "proton0"}}, {"org.x": {}}], ["proton0"]),
+                                  ([{nm: {"Interface": "lo"}}, {nm: {}}], None)):
+            with mock.patch.object(Gio, "bus_get_sync", return_value=objects(devices)):
+                self.assertEqual(proton_client._nm_device_names(), expected)
+        self.assertEqual(calls[0], ("org.freedesktop.NetworkManager", "/org/freedesktop",
+                                    "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"))
+        with mock.patch.object(Gio, "bus_get_sync", side_effect=RuntimeError("no bus")):
+            self.assertIsNone(proton_client._nm_device_names())
 
     def test_with_no_record_to_go_by_a_takeover_cannot_be_ruled_out(self):
         protections = proton_client._SharedProtections()  # no record handle (another library version)

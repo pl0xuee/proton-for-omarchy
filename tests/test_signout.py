@@ -252,6 +252,16 @@ class SignOutTests(unittest.TestCase):
         os.makedirs(self.proc)
         self._proc = getattr(proton_client, "PROC", None)
         proton_client.PROC = self.proc
+        self.mounts = os.path.join(self.tmp.name, "mounts")  # stands in for /proc/self/mounts
+        with open(self.mounts, "w") as fh:
+            fh.write("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
+        self._mounts = getattr(proton_client, "PROC_MOUNTS", None)
+        proton_client.PROC_MOUNTS = self.mounts
+        self.status = os.path.join(self.tmp.name, "status")  # stands in for /proc/self/status
+        with open(self.status, "w") as fh:
+            fh.write("Name:\tpython3\nPid:\t4000\nNSpid:\t4000\n")
+        self._status = getattr(proton_client, "PROC_SELF_STATUS", None)
+        proton_client.PROC_SELF_STATUS = self.status
         self.settings = os.path.join(self.tmp.name, "settings.json")
         with open(self.settings, "w") as fh:
             fh.write('{"killswitch": 1}')
@@ -280,6 +290,10 @@ class SignOutTests(unittest.TestCase):
             proton_client.SYS_NET = self._sys_net
         if self._proc is not None:
             proton_client.PROC = self._proc
+        if self._mounts is not None:
+            proton_client.PROC_MOUNTS = self._mounts
+        if self._status is not None:
+            proton_client.PROC_SELF_STATUS = self._status
         if self._runtime is None:
             os.environ.pop("XDG_RUNTIME_DIR", None)
         else:
@@ -733,7 +747,7 @@ class SignOutTests(unittest.TestCase):
                 if os.path.exists(os.path.join(self.sys_net, "proton0")):
                     os.unlink(os.path.join(self.sys_net, "proton0"))
 
-    def real_connector(self, on_record=None, owned=False):
+    def real_connector(self, on_record=None, owned=False, kill_switch=0):
         """Proton's own VPNConnector and state machine, with recording stand-ins for
         the kill switch, split tunneling and the connection found on record."""
         try:
@@ -814,7 +828,7 @@ class SignOutTests(unittest.TestCase):
 
         connection = Connection() if on_record else None
 
-        def settings(kill_switch=0):
+        def settings(kill_switch=kill_switch):
             return SimpleNamespace(killswitch=kill_switch, protocol="wireguard", features=SimpleNamespace(
                 split_tunneling=SplitTunneling.from_dict({"enabled": True})))
 
@@ -928,8 +942,13 @@ class SignOutTests(unittest.TestCase):
         real.run(real.connector.update_credentials())
         self.assertEqual(real.log, [])
         self.assertTrue(real.protections.take_held())  # the panel says it applies next connection
-        # The plugin's next connection is its own: the user connecting replaces it.
+        # No connection on record any more, the kill switch still there: still
+        # nobody's to clear (another Linux user's client brings up the same one).
         os.unlink(os.path.join(self.record_dir, "connection_persistence.json"))
+        real.run(real.connector.apply_settings(real.settings()))
+        self.assertEqual(real.log, [])
+        # Gone (that client tidied up): Proton's own again.
+        os.unlink(os.path.join(self.sys_net, "pvpnksintrf0"))
         real.run(real.connector.apply_settings(real.settings()))
         self.assertIn("kill switch off", real.log)
 
@@ -1165,8 +1184,9 @@ class SignOutTests(unittest.TestCase):
             self.assertTrue(proton_client._other_client_running())
             self.assertTrue(proton_client._tunnel_device_up())
             self.assertTrue(proton_client._protections_in_place())
-        # A process of this user's whose command line cannot be read may be one; a
-        # process that exited meanwhile, or another user's, is not.
+        # A process whose command line cannot be read may be one, this user's or
+        # another's (a client of another user, or run as root, sets the same
+        # host-wide kill switch); a process that exited meanwhile is not.
         self.process(4300, "/usr/bin/bash")
 
         def unreadable(path, *a, **k):
@@ -1176,13 +1196,112 @@ class SignOutTests(unittest.TestCase):
         with mock.patch("builtins.open", unreadable):
             self.assertTrue(proton_client._other_client_running())
             other_user = os.getuid() + 1
-            with mock.patch.object(proton_client.os, "getuid", lambda: other_user):
-                self.assertFalse(proton_client._other_client_running())
+            with mock.patch.object(proton_client.os, "getuid", lambda: other_user), \
+                    mock.patch.object(proton_client.os, "stat", lambda *a, **k: os.stat_result((0,) * 10)):
+                self.assertTrue(proton_client._other_client_running())
+        self.assertFalse(proton_client._other_client_running())
+        # Other users' processes hidden from view (/proc mounted with hidepid): a
+        # client of theirs cannot be seen, so one may be running.
+        for options, hidden in (("rw,nosuid,hidepid=2", True), ("rw,hidepid=invisible,gid=54321", True),
+                                ("rw,hidepid=1", True), ("rw,hidepid=ptraceable", True),
+                                ("rw,hidepid=noaccess", True), ("rw,hidepid=0", False),
+                                ("rw,hidepid=off", False), ("rw,subset=pid", False), ("rw,relatime", False)):
+            with self.subTest(options=options):
+                with open(self.mounts, "w") as fh:
+                    fh.write(f"sysfs /sys sysfs rw 0 0\nproc /proc proc {options} 0 0\n")
+                self.assertEqual(proton_client._other_client_running(), hidden)
+        for unknown in ("sysfs /sys sysfs rw 0 0\n", None):
+            with self.subTest(mounts=unknown):
+                if unknown is None:
+                    os.unlink(self.mounts)
+                else:
+                    with open(self.mounts, "w") as fh:
+                        fh.write(unknown)
+                self.assertTrue(proton_client._other_client_running())  # cannot be told
+        # Members of the group hidepid exempts (gid=) see every process; the last
+        # mount on /proc is the one in view.
+        with open(self.mounts, "w") as fh:
+            fh.write("proc /proc proc rw,hidepid=invisible,gid=54321 0 0\n")
+        with mock.patch.object(proton_client.os, "getgroups", lambda: [7, 54321]):
+            self.assertFalse(proton_client._other_client_running())
+        with mock.patch.object(proton_client.os, "getgroups", lambda: [7]), \
+                mock.patch.object(proton_client.os, "getegid", lambda: 54321):
+            self.assertFalse(proton_client._other_client_running())
+        for mounts, hidden in (("proc /proc proc rw 0 0\nproc /proc proc rw,hidepid=2 0 0\n", True),
+                               ("proc /proc proc rw,hidepid=2 0 0\nproc /proc proc rw 0 0\n", False),
+                               ("proc /proc proc rw 0 0\ntmpfs /proc tmpfs rw 0 0\n", True)):
+            with self.subTest(mounts=mounts):
+                with open(self.mounts, "w") as fh:
+                    fh.write(mounts)
+                self.assertEqual(proton_client._other_client_running(), hidden)
+        with open(self.mounts, "w") as fh:
+            fh.write("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
+        # A read error other than the process having gone may hide one too.
+        def failing(path, *a, **k):
+            if path == os.path.join(self.proc, "4300", "cmdline"):
+                raise OSError(errno.EIO, "I/O error")
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", failing):
+            self.assertTrue(proton_client._other_client_running())
         shutil.rmtree(os.path.join(self.proc, "4300"))
         os.makedirs(os.path.join(self.proc, "4301"))  # gone before its command line was read
         self.assertFalse(proton_client._other_client_running())
         self.assertFalse(proton_client._tunnel_device_up())
         self.assertFalse(proton_client._protections_in_place())
+
+    def test_a_sandboxed_bridge_cannot_see_other_clients(self):
+        # In a PID namespace of its own, the host's processes are out of view.
+        for status, hidden in (("NSpid:\t4000\n", False), ("NSpid:\t248498\t2\n", True),
+                               ("Name:\tpython3\n", False), (None, True)):
+            with self.subTest(status=status):
+                if status is None:
+                    os.unlink(self.status)
+                else:
+                    with open(self.status, "w") as fh:
+                        fh.write(status)
+                self.assertEqual(proton_client._other_client_running(), hidden)
+
+    def test_a_save_reads_the_shared_settings_afresh(self):
+        # Proton keeps the settings it first read for the life of the process; the
+        # official app or CLI may have changed the file since (the Kill Switch,
+        # say), and a save writes every setting back.
+        persistence = SimpleNamespace(_settings=object())
+        self.client.api = SimpleNamespace(_settings_persistence=persistence)
+        self.client._forget_cached_settings()
+        self.assertIsNone(persistence._settings)
+        for method in (ProtonClient.set_setting, ProtonClient._load_settings_cache):
+            source = inspect.getsource(method)
+            self.assertLess(source.index("self._forget_cached_settings()"),
+                            source.index("await self.api.load_settings()"))
+        self.client.api = SimpleNamespace()  # another library version: left alone
+        self.client._forget_cached_settings()
+
+    def test_this_plugin_run_by_another_user_is_another_client(self):
+        from unittest import mock
+        bridge = ("/usr/bin/python3", "-I", "-u",
+                  "/home/other/.config/omarchy/plugins/pl0xuee.proton-for-omarchy/backend/bridge.py")
+        self.process(4400, *bridge)
+        real_stat = os.stat
+        owner = {"uid": os.getuid()}
+
+        def stat(path, *a, **k):
+            if path == os.path.join(self.proc, "4400"):
+                result = list(real_stat(path))
+                result[4] = owner["uid"]
+                return os.stat_result(result)
+            return real_stat(path, *a, **k)
+        with mock.patch.object(proton_client.os, "stat", stat):
+            # This user's other bridge shares the plugin's records: not another client.
+            self.assertFalse(proton_client._other_client_running())
+            owner["uid"] = os.getuid() + 1  # another Linux user's, or root's
+            self.assertTrue(proton_client._other_client_running())
+        # Only this plugin's bridge counts.
+        for args in (("/usr/bin/python3", "-I", "-u", "/home/other/project/backend/bridge.py"),
+                     ("/usr/bin/python3", "/home/other/pl0xuee.proton-for-omarchy/backend/other.py"),
+                     ("/usr/bin/bash", "/home/other/pl0xuee.proton-for-omarchy/backend/bridge.py")):
+            with self.subTest(args=args):
+                self.assertFalse(proton_client._is_plugin_bridge(list(args)))
+        self.assertTrue(proton_client._is_plugin_bridge(list(bridge)))
 
     def test_a_long_command_line_is_read_in_full(self):
         self.process(4310, "/usr/bin/python3", "-X", "dev", "-W", "ignore", "-s", "-E", "-u", "/usr/bin/protonvpn-app")
@@ -4312,21 +4431,26 @@ class SignOutTests(unittest.TestCase):
     def test_an_unreadable_record_from_this_boot_keeps_a_left_on_kill_switch(self):
         # No connection of the plugin's: a start, or a save, leaves protections in
         # place while the record cannot be read, however long it has been so.
+        # One from before this boot names no connection of this boot: only a
+        # permanent kill switch this user's setting accounts for is theirs then.
         record = os.path.join(self.record_dir, "connection_persistence.json")
-        open(os.path.join(self.sys_net, "pvpnksintrf0"), "w").close()
         with open(os.path.join(self.proc, "stat"), "w") as fh:
             fh.write(f"cpu  1 2 3\nbtime {int(time.time()) - 600}\nprocesses 5\n")
-        for age, kept in ((5, True), (None, False)):
-            with self.subTest(age=age):
+        for age, device, setting, kept in ((5, "pvpnksintrf0", 0, True), (5, "pvpnksintrf1", 2, True),
+                                           (None, "pvpnksintrf0", 0, True), (None, "pvpnksintrf0", 2, True),
+                                           (None, "pvpnksintrf1", 0, True), (None, "pvpnksintrf1", 2, False)):
+            with self.subTest(age=age, device=device, setting=setting):
+                open(os.path.join(self.sys_net, device), "w").close()
                 with open(record, "w") as fh:
                     fh.write("")
                 if age is None:  # from before this boot: names no connection of this boot
                     os.utime(record, (0, 0))
                 else:
                     os.utime(record, (time.time() - age, time.time() - age))
-                real = self.real_connector()
-                self.assertEqual("kill switch off" not in real.log, kept)
+                real = self.real_connector(kill_switch=setting)
+                self.assertEqual(real.log == [], kept)
                 self.assertEqual(real.protections.left_by_other_client(), kept)
+                os.unlink(os.path.join(self.sys_net, device))
 
     def test_a_record_rewritten_while_read_counts_as_being_written(self):
         from unittest import mock
@@ -4447,12 +4571,20 @@ class SignOutTests(unittest.TestCase):
         os.utime(record, (1000, 1000))
         with open(os.path.join(self.proc, "stat"), "w") as fh:
             fh.write("cpu  1 2 3\nbtime 2000\nprocesses 5\n")
-        self.assertIn("kill switch off", self.real_connector().log)  # Proton's own start
+        self.assertIn("kill switch on", self.real_connector(kill_switch=2).log)  # Proton's own start
         self.client.protections = proton_client._SharedProtections()
         from proton.vpn.connection.persistence import ConnectionPersistence
         self.client.protections._persistence = ConnectionPersistence(self.record_dir)
+        self.client.protections.kill_switch_setting = 2
         self.connector.is_connection_active = False
         self.client._require_no_tunnel()  # connect at login goes ahead
+        # A permanent kill switch the user's setting does not account for is
+        # another Linux user's, or root's: left alone.
+        self.assertEqual(self.real_connector(kill_switch=1).log, [])
+        self.client.protections.kill_switch_setting = 1
+        with self.assertRaises(ProtocolError):
+            self.client._require_no_tunnel()
+        self.client.protections.kill_switch_setting = 2
         os.utime(record, (3000, 3000))  # written this boot: another client's
         self.assertTrue(self.client.protections.left_by_other_client())
 
@@ -4514,11 +4646,86 @@ class SignOutTests(unittest.TestCase):
         open(os.path.join(self.sys_net, "pvpnksintrf1"), "w").close()
         self.assertTrue(protections.left_by_other_client())
         # A record naming no connection is no proof that nobody owns them.
-        for result, expected in ((None, False), (SimpleNamespace(connection_id=""), True),
-                                 (OSError("unreadable"), True)):
-            with self.subTest(result=result):
+        # No record: whose they are is unknown (another Linux user's or root's
+        # client never writes this user's), unless the user's own Permanent
+        # setting accounts for them.
+        for result, setting, expected in ((None, None, True), (None, 1, True), (None, 2, False),
+                                          (SimpleNamespace(connection_id=""), None, True),
+                                          (SimpleNamespace(connection_id=""), 2, True),
+                                          (OSError("unreadable"), None, True), (theirs, 2, True)):
+            with self.subTest(result=result, setting=setting):
                 protections._persistence = Record(result)
+                protections.kill_switch_setting = setting
                 self.assertEqual(protections.left_by_other_client(), expected)
+
+    def test_another_users_protections_with_no_record_are_left_alone(self):
+        # Another Linux user's (or root's) client is connecting, or connected: its
+        # kill switch and IPv6 leak protection are host-wide, but it never writes
+        # this user's connection record, and its process may not be visible.
+        for device in ("pvpnksintrf0", "pvpnrouteintrf0", "ipv6leakintrf0", "pvpnksintrf1"):
+            with self.subTest(device=device):
+                path = os.path.join(self.sys_net, device)
+                open(path, "w").close()
+                real = self.real_connector()
+                self.assertEqual(real.log, [])  # the start
+                real.run(real.connector.apply_settings(real.settings()))  # an unrelated setting
+                self.assertEqual(real.log, [])
+                self.assertTrue(real.protections.take_held())
+                self.client.protections = proton_client._SharedProtections()
+                self.client.protections._persistence = SimpleNamespace(load=lambda: None)
+                self.client.protections.kill_switch_setting = 1
+                self.connector.is_connection_active = False
+                with self.assertRaises(ProtocolError) as caught:  # connect at login
+                    self.client._require_no_tunnel()
+                self.assertEqual(caught.exception.code, "other_client_blocking")
+                # Not even the user's own Kill Switch change from the panel: nothing
+                # shows these are this user's (that one is for what this user's
+                # other clients left on record).
+                real.protections.taking_over = True
+                real.run(real.connector.apply_settings(real.settings()))
+                self.assertEqual(real.log, [])
+                os.unlink(path)
+        # A permanent kill switch with the user's setting Permanent is their own:
+        # it comes back with every boot, before any connection.
+        open(os.path.join(self.sys_net, "pvpnksintrf1"), "w").close()
+        real = self.real_connector(kill_switch=2)
+        self.assertIn("kill switch on", real.log)
+        self.assertFalse(real.protections.left_by_other_client())
+        self.client.protections.kill_switch_setting = 2
+        self.client._require_no_tunnel()
+        # ... but not anything beside it: a non-permanent one, a routed one (only
+        # there while a connection is set up or up) or IPv6 leak protection
+        # (never permanent).
+        for extra in ("pvpnksintrf0", "pvpnrouteintrf0", "pvpnrouteintrf1", "ipv6leakintrf0", "ipv6leakintrf1"):
+            with self.subTest(extra=extra):
+                open(os.path.join(self.sys_net, extra), "w").close()
+                self.assertEqual(self.real_connector(kill_switch=2).log, [])
+                with self.assertRaises(ProtocolError):
+                    self.client._require_no_tunnel()
+                os.unlink(os.path.join(self.sys_net, extra))
+        # With no record to go by at all, whose they are cannot be told.
+        self.client.protections._persistence = None
+        self.assertTrue(self.client.protections.left_by_other_client())
+        os.unlink(os.path.join(self.sys_net, "pvpnksintrf1"))
+        self.assertFalse(self.client.protections.left_by_other_client())  # nothing in place
+
+    def test_the_kill_switch_setting_reaches_the_protection_checks(self):
+        from unittest import mock
+        protections = self.client.protections = proton_client._SharedProtections()
+        self.client._note_kill_switch({"killswitch": 2})
+        self.assertEqual(protections.kill_switch_setting, 2)
+        self.client._note_kill_switch(None)
+        self.assertIsNone(protections.kill_switch_setting)
+        for method in (ProtonClient._load_settings_cache, ProtonClient.set_setting):
+            source = inspect.getsource(method)
+            self.assertIn("self._note_kill_switch(self._settings_cache)", source)
+        # The step's own setting, which Proton applies, counts too.
+        state = SimpleNamespace(type=0, context=SimpleNamespace(connection=None, kill_switch_setting=1))
+        protections._other_client_check(state)
+        self.assertEqual(protections.kill_switch_setting, 1)
+        # Unreadable protection devices count as unexplained.
+        with mock.patch.object(proton_client.os, "listdir", side_effect=PermissionError):
+            self.assertTrue(proton_client._protections_unexplained(2))
 
     def test_connect_at_login_stands_down_for_another_clients_kill_switch_left_on(self):
         protections = self.client.protections = proton_client._SharedProtections()

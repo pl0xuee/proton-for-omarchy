@@ -153,6 +153,8 @@ def _tunnel_device_up() -> bool:
 OTHER_CLIENT_NAMES = frozenset({"protonvpn-app", "protonvpn"})  # the official app, the CLI
 OTHER_CLIENT_MODULES = {"proton.vpn.app": "protonvpn-app", "proton.vpn.cli": "protonvpn"}
 PROC = "/proc"
+PROC_MOUNTS = "/proc/self/mounts"
+PROC_SELF_STATUS = "/proc/self/status"
 CMDLINE_MAX_BYTES = 65536
 CMDLINE_MAX_ARGS = 256
 
@@ -196,36 +198,101 @@ def _is_other_client(args: list[str]) -> bool:
     return False
 
 
+def _processes_hidden() -> bool:
+    """Whether /proc hides other users' processes (mounted with hidepid): then a
+    Proton client another user runs cannot be seen, let alone told apart. One
+    that cannot be told is taken as hiding them."""
+    try:
+        with open(PROC_MOUNTS, "rb") as fh:
+            mounts = fh.read(1 << 20).decode("utf-8", "replace").splitlines()
+    except OSError:
+        return True
+    options = None
+    for line in mounts:  # the last mount on /proc is the one in view
+        fields = line.split()
+        if len(fields) >= 4 and fields[1] == "/proc":
+            options = fields[3].split(",") if fields[2] == "proc" else None
+    if options is None:
+        return True  # no proc on /proc: nothing in view can be told
+    if any(o in ("hidepid=0", "hidepid=off") for o in options) \
+            or not any(o.startswith("hidepid=") for o in options):
+        return False
+    # Members of the group named by gid= see every process.
+    exempt = [o[4:] for o in options if o.startswith("gid=")]
+    try:
+        groups = {os.getegid(), *os.getgroups()}
+        return not any(int(g) in groups for g in exempt)
+    except (OSError, ValueError):
+        return True
+
+
+def _in_nested_pid_namespace() -> bool:
+    """Whether this process runs in a PID namespace of its own (a sandbox): then
+    the host's other processes, any Proton client among them, are out of view.
+    One that cannot be told is taken as such."""
+    try:
+        with open(PROC_SELF_STATUS, "rb") as fh:
+            status = fh.read(1 << 16).decode("ascii", "replace")
+    except OSError:
+        return True
+    for line in status.splitlines():
+        if line.startswith("NSpid:"):
+            return len(line.split()) != 2
+    return False  # a kernel without PID namespaces
+
+
 def _other_client_running() -> bool:
     """Whether another Proton VPN client (the official app, or a CLI command other
-    than its help) is running. Each process's program, module or CLI
-    command is compared in memory; nothing is logged or kept."""
+    than its help) is running, or may be: the kill switch is one for the whole
+    host, so a client of any user counts, and a process that cannot be read, or
+    processes hidden from view, may be one. Each process's program, module or
+    CLI command is compared in memory; nothing is logged or kept."""
     me = str(os.getpid())
+    uid = os.getuid()
+    if _processes_hidden() or _in_nested_pid_namespace():
+        return True  # another user's client cannot be seen: one may be running
     try:
         entries = os.listdir(PROC)
     except OSError:
         return True  # cannot be told: one may be running
-    uid = os.getuid()
     for name in entries:
         if not name.isdigit() or name == me:
             continue
         try:
             with open(os.path.join(PROC, name, "cmdline"), "rb") as fh:
                 raw = fh.read(CMDLINE_MAX_BYTES)
-        except PermissionError:
-            # Another user's process (hidepid) is skipped; one of this user's that
-            # cannot be read may be a Proton client.
-            try:
-                if os.stat(os.path.join(PROC, name)).st_uid == uid:
-                    return True
-            except OSError:
-                pass
-            continue
-        except OSError:
+        except (FileNotFoundError, ProcessLookupError):
             continue  # it exited meanwhile
+        except OSError:
+            # Unreadable (a client run by another user, or as root, sets the same
+            # host-wide kill switch): whose it is cannot be told.
+            return True
         args = [a.decode("utf-8", "replace") for a in raw.split(b"\0")[:CMDLINE_MAX_ARGS] if a]
         if _is_other_client(args):
             return True
+        if _is_plugin_bridge(args):
+            # This plugin, run by another Linux user (or root): a Proton client of
+            # its own. This user's other bridges share the plugin's records.
+            try:
+                if os.stat(os.path.join(PROC, name)).st_uid != uid:
+                    return True
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return True
+    return False
+
+
+def _is_plugin_bridge(args: list[str]) -> bool:
+    """This plugin's bridge (python3 -I -u <plugin>/backend/bridge.py)."""
+    if not args or not os.path.basename(args[0]).startswith("python"):
+        return False
+    for arg in args[1:]:
+        if arg.startswith("-"):
+            continue
+        parts = arg.split("/")
+        return len(parts) >= 3 and parts[-1] == "bridge.py" and parts[-2] == "backend" \
+            and "proton-for-omarchy" in parts[-3]
     return False
 
 
@@ -237,6 +304,10 @@ def _another_client_active() -> bool:
 # (its NetworkManager and WireGuard kill switches alike), routed and permanent
 # variants included: while one is there, that protection is in place.
 PROTECTION_DEVICE_PREFIXES = ("pvpnksintrf", "pvpnrouteintrf", "ipv6leakintrf")
+# The one a Permanent Kill Switch brings back at every boot, before any connection
+# (Proton's routed kill switch is there only while a connection is set up or up,
+# and its IPv6 leak protection is never permanent).
+PERMANENT_KILL_SWITCH_DEVICE = "pvpnksintrf1"
 # Proton's connection record is a few hundred bytes; a read that catches it being
 # written is tried again a few times before ownership counts as unknown.
 OWN_WRITE_KEY = "proton_for_omarchy_write"  # a random value in the plugin's own ownerless record
@@ -275,6 +346,30 @@ def _protections_in_place() -> bool:
     except OSError:
         return True  # cannot be told: they may be
     return any(name.startswith(PROTECTION_DEVICE_PREFIXES) for name in names)
+
+
+def _protections_unexplained(kill_switch_setting) -> bool:
+    """Protections in place that this user's Kill Switch setting does not
+    account for, with no connection on record to say whose they are. Proton
+    names the devices of a permanent kill switch with a 1 and the others with a
+    0, and the kill switch is host-wide: another Linux user's or root's client,
+    connecting or not, brings up the same ones. Only the full permanent one,
+    while this user's setting is Permanent, is accounted for: it comes back with
+    every boot and before any connection. Anything that cannot be read counts."""
+    try:
+        names = os.listdir(SYS_NET)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    try:
+        permanent = kill_switch_setting is not None and int(kill_switch_setting) == 2
+    except (TypeError, ValueError):
+        permanent = False
+    for name in names:
+        if name.startswith(PROTECTION_DEVICE_PREFIXES) and not (permanent and name == PERMANENT_KILL_SWITCH_DEVICE):
+            return True
+    return False
 
 
 def _stand_down_error(guard: "_LoginTunnelGuard | None" = None) -> ProtocolError:
@@ -402,6 +497,7 @@ class _SharedProtections:
         self._start_undo: list[Callable[[], None]] | None = None
         self.on_kept: Callable[[], None] | None = None  # told when a tear-down left protections on
         self._own: list = []  # connections this process's connector brought up
+        self.kill_switch_setting = None  # this user's (Proton's KillSwitchSetting), once known
 
     def _other_client_check(self, state, applying: bool = False,
                             ended_elsewhere: bool = False) -> Callable[[], bool] | None:
@@ -410,6 +506,9 @@ class _SharedProtections:
         included), which is left to Proton."""
         context = getattr(state, "context", None)
         connection = getattr(context, "connection", None)
+        setting = getattr(context, "kill_switch_setting", None)
+        if setting is not None:
+            self.kill_switch_setting = setting  # what this step applies
         if ended_elsewhere and connection is not None and connection is not self.foreign:
             # The plugin's own connection ended without a disconnect of its own:
             # another client replacing it (a CLI connect, say) has its kill switch
@@ -472,27 +571,57 @@ class _SharedProtections:
         switch or IPv6 leak protection is still in place. Proton's connection
         record, which only a clean-up removes, still names that connection, and
         it outlives a shell restart, which the plugin's memory of it does not."""
-        if self._persistence is None or not _protections_in_place():
-            return False
+        return self._protections_owner() in ("client", "unknown")
+
+    def _protections_owner(self) -> str | None:
+        """Whose the protections in place are: None (none in place, or no record
+        to go by), "own" (the plugin's), "client" (another client of this user,
+        by Proton's record of its connection, which only this user's clients
+        write) or "unknown" (no connection of this boot on record, and not what
+        this user's Kill Switch setting brings up: another Linux user's or root's
+        client, say)."""
+        if not _protections_in_place():
+            return None
+        if self._persistence is None:
+            return "unknown"  # no record to go by: whose they are cannot be told
+        verdict = self._record_verdict()
+        if verdict is True:
+            return "client"
+        if verdict is False:
+            return "own"
+        return "unknown" if self._unexplained() else None
+
+    def _record_verdict(self):
+        """True: the record names another client's connection of this boot (or
+        cannot be read). False: the plugin's own. None: no connection of this
+        boot on record."""
         record = self._record()
         if record[0] == "partial":
             # Being written, or left unreadable (a client killed mid-write, a read
             # error): whose it is cannot be told, so it stays. Only one from before
             # this boot names no connection of this boot.
-            return _this_boot(record[1])
+            return True if _this_boot(record[1]) else None
         if record[0] != "valid":
-            return False
+            # No connection on record: another Linux user's or root's client
+            # (the kill switch is host-wide), connecting or connected, never
+            # writes this user's record.
+            return None
         if not record[1]:
             # Complete, but naming no connection: a connect that failed before
             # Proton set it up saves that. The plugin's own is noted as such;
             # another client's, or one whose writer cannot be told, keeps them.
-            return not self._own_empty(record) and _this_boot(record[2])
+            if self._own_empty(record):
+                return False
+            return True if _this_boot(record[2]) else None
         if record[1] == _read_owned_id():
             return False
         # A record from before this boot names no connection of this boot: the
         # plugin's own, say, from a shutdown while connected, whose marker went
         # with the boot. A permanent kill switch that came back is the setting's.
-        return _this_boot(record[2])
+        return True if _this_boot(record[2]) else None
+
+    def _unexplained(self) -> bool:
+        return _protections_unexplained(self.kill_switch_setting)
 
     def _record(self) -> tuple:
         """Proton's record: ("absent",), ("valid", connection id, written at in
@@ -669,8 +798,11 @@ class _SharedProtections:
             entry["record"], entry["removed"] = record, False
 
     def _another_client_involved(self) -> bool:
-        if self.taking_over:  # the user's own Kill Switch change: theirs to make
-            return _another_client_active()
+        if self.taking_over:
+            # The user's own Kill Switch change: theirs to make over what this
+            # user's other clients left, never over protections nobody of this
+            # user's can be shown to own (another Linux user's, or root's).
+            return _another_client_active() or self._protections_owner() == "unknown"
         return _another_client_active() or self.left_by_other_client()
 
     def release_foreign(self, connection) -> None:
@@ -3575,10 +3707,28 @@ class ProtonClient:
 
     # -------------------------------------------------------------- settings
 
+    def _forget_cached_settings(self) -> None:
+        """Proton keeps the settings it read first in memory for the life of the
+        process, but the file is shared with the official app and CLI: dropping
+        that copy reads them afresh, so a save never writes back a value (the
+        Kill Switch, say) another client changed meanwhile."""
+        persistence = getattr(self.api, "_settings_persistence", None)
+        if persistence is not None and hasattr(persistence, "_settings"):
+            persistence._settings = None
+
     async def _load_settings_cache(self) -> dict:
+        self._forget_cached_settings()
         settings = await self.api.load_settings()
         self._settings_cache = self._settings_dict(settings)
+        self._note_kill_switch(self._settings_cache)
         return self._settings_cache
+
+    def _note_kill_switch(self, settings: dict | None) -> None:
+        """Tells the protection checks this user's Kill Switch setting: a
+        permanent kill switch it accounts for is the user's own."""
+        protections = getattr(self, "protections", None)
+        if protections is not None:
+            protections.kill_switch_setting = (settings or {}).get("killswitch")
 
     def _settings_dict(self, s) -> dict:
         st = s.features.split_tunneling
@@ -3631,6 +3781,7 @@ class ProtonClient:
         tier = self._tier()
         if key in PAID_KEYS and tier < 1:
             raise ProtocolError("upgrade_required", "This setting needs a paid Proton VPN plan")
+        self._forget_cached_settings()  # the file as the official app or CLI left it
         settings = await self.api.load_settings()
         protections = getattr(self, "protections", None)
         # Following another client's tunnel: a save never disconnects or replaces
@@ -3732,6 +3883,7 @@ class ProtonClient:
             self.last_state["requiresReconnectFlags"] = sorted(self.requires_reconnect)
             self.emit("state", self.last_state)
         self._settings_cache = self._settings_dict(settings)
+        self._note_kill_switch(self._settings_cache)
         self.emit("settings", self._settings_cache)
         return {"appliedLive": connected and not requires_reconnect and tier >= 1 and not held,
                 "requiresReconnect": requires_reconnect, "disconnected": needs_disconnect,

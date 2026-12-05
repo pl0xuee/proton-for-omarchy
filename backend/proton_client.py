@@ -1790,7 +1790,7 @@ def _record_step(path: str, step) -> bool:
     finally:
         if lock >= 0:
             os.close(lock)
-            if _own_set_aside(path):
+            if _set_aside_for(path):
                 _retry_set_aside(path)
 
 
@@ -1799,45 +1799,122 @@ _RETRYING: set = set()
 _RETRY_LOCK = threading.Lock()
 
 
-def _own_set_aside(path: str) -> bool:
-    groups = _set_aside_groups(path)
-    return bool(groups) and any(pid == os.getpid() for pid, _ in groups)
+def _started_after(pid: int, when_ns: int) -> bool:
+    """Whether process `pid` started after `when_ns` (wall clock): then it cannot
+    have made a file that was there by then (a pid reused, after a reboot say)."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            data = fh.read()
+        ticks = int(data[data.rindex(b")") + 2:].split()[19])  # field 22: start, in ticks since boot
+        with open("/proc/stat", "rb") as fh:
+            btime = next(int(line.split()[1]) for line in fh if line.startswith(b"btime "))
+        started = btime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        return False
+    return started > when_ns / 1e9 + 2  # btime is whole seconds: never close enough to be told apart
+
+
+def _owner_gone(directory: str, name: str, pid: int, token: str) -> bool:
+    """Whether the plugin process that set this record aside has gone: no process
+    has its pid, or the one that has it now started after the files were last
+    changed (a pid reused). One that cannot be told is taken as running."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OverflowError, ValueError):
+        return False
+    except OSError:
+        pass  # running, as another user: still told by its start
+    side = os.path.join(directory, f"{name}.{pid}.{token}{SIDE_SUFFIX}")
+    changed = []
+    for file in (side, _journal_path(side), _journal_path(side) + JOURNAL_NEW):
+        try:
+            changed.append(os.lstat(file).st_ctime_ns)
+        except OSError:
+            pass
+    return bool(changed) and _started_after(pid, min(changed))
+
+
+def _recoverable_set_aside(path: str) -> bool:
+    """Whether anything set aside for `path` is this process's to put back: set
+    aside by this process, or by one that has gone (a previous run stopped
+    midway, a record a client was still writing kept aside at startup). One of
+    a live plugin process is left to that process."""
+    directory, name = os.path.split(path)
+    return any(pid == os.getpid() or _owner_gone(directory, name, pid, token)
+               for pid, token in _set_aside_groups(path) or ())
+
+
+class _OncePerState(logging.Filter):
+    """In one retry thread: a warning logged again on every try, unchanged (a
+    record that cannot be put back yet), is logged only when it first appears."""
+
+    def __init__(self):
+        super().__init__()
+        self.thread = threading.get_ident()
+        self.seen: set = set()
+        self.now: set = set()
+
+    def filter(self, record):
+        if threading.get_ident() != self.thread:
+            return True
+        message = record.getMessage()
+        self.now.add(message)
+        return message not in self.seen
+
+    def next_try(self):
+        self.seen, self.now = self.now, set()
 
 
 def _retry_set_aside(path: str) -> None:
-    """What a step of this process left set aside (a record a client is still
-    writing, say, with the plugin's own in its place meanwhile) is put back by
-    itself as soon as it can be, under the same lock as every step, not only at
-    this process's next record step."""
+    """Anything set aside for `path` is put back by itself as soon as it can be,
+    under the same lock as every step, not only at the next record step: a
+    record a client is still writing, say, with another record in its place
+    meanwhile, left by a step of this process or found at startup. A live plugin
+    process's records are watched, not touched: should it go without putting
+    them back, they are put back here. One thread per path, while anything is
+    set aside."""
     with _RETRY_LOCK:
         if path in _RETRYING:
             return
         _RETRYING.add(path)
 
     def run():
+        quiet = _OncePerState()
+        log.addFilter(quiet)
         try:
             tries = 0
             while True:
                 time.sleep(RETRY_DELAYS[min(tries, len(RETRY_DELAYS) - 1)])
                 tries += 1
-                if not _own_set_aside(path):
-                    return
-                lock = _lock_records(LOCK_WAIT)
-                if lock is None:
-                    continue
-                if lock < 0:
-                    return
                 try:
-                    _recover_side_records_locked(path, own=True)
-                except OSError as exc:
+                    with _RETRY_LOCK:  # one found meanwhile by a step that saw this running is never missed
+                        if _set_aside_groups(path) == set():
+                            _RETRYING.discard(path)
+                            return
+                    if not _recoverable_set_aside(path):
+                        continue  # a live plugin process's (or not listed now): watched
+                    lock = _lock_records(LOCK_WAIT)
+                    if lock is None:
+                        continue
+                    if lock < 0:  # nowhere to keep the lock: nothing is put back
+                        with _RETRY_LOCK:
+                            _RETRYING.discard(path)
+                        return
+                    try:
+                        _recover_side_records_locked(path, own=True)
+                    finally:
+                        os.close(lock)
+                        quiet.next_try()
+                except OSError as exc:  # tried again later
                     log.warning("could not put back a set-aside record: %s", type(exc).__name__)
-                finally:
-                    os.close(lock)
         except Exception:  # noqa: BLE001 - never takes the backend down; the next step tries again
             log.warning("stopped putting back a set-aside record")
-        finally:
             with _RETRY_LOCK:
                 _RETRYING.discard(path)
+        finally:
+            log.removeFilter(quiet)
     threading.Thread(target=run, name="record-put-back", daemon=True).start()
 
 
@@ -2039,7 +2116,7 @@ def _swap_in_record_once(path: str, data: bytes, may_replace) -> bool | None:
         if holds == "disposable":
             _done_with(side, journal)
         else:
-            log.warning("kept a connection record aside, to be put back at the next start")
+            log.warning("kept a connection record aside, to be put back as soon as it can be")
 
 
 def _take_out_record(path: str, may_remove) -> bool:
@@ -2121,7 +2198,7 @@ def _take_out_record_once(path: str, may_remove) -> bool:
             if not os.path.lexists(side):
                 _unlink_quietly(journal)
         else:
-            log.warning("kept a connection record aside, to be put back at the next start")
+            log.warning("kept a connection record aside, to be put back as soon as it can be")
 
 
 def _plugins_own_record(found: tuple) -> bool:
@@ -2282,10 +2359,15 @@ def _recover_side_records(path: str) -> None:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return  # another plugin process is at it (its next record step puts it back)
+            return  # another plugin process is at it: put back by the retry, as soon as it can be
         _recover_side_records_locked(path)
     finally:
         os.close(lock)
+        # Anything still set aside (a record a client is still writing, kept aside
+        # until it is whole; or the lock was held) goes back by itself, not only at
+        # the next record step.
+        if _set_aside_for(path):
+            _retry_set_aside(path)
 
 
 def _recover_side_records_locked(path: str, own: bool = False) -> None:
@@ -2296,17 +2378,8 @@ def _recover_side_records_locked(path: str, own: bool = False) -> None:
     if groups is None:
         return
     for pid, token in sorted(groups):
-        if pid == os.getpid():
-            if not own:
-                continue
-        else:
-            try:
-                os.kill(pid, 0)
-                continue  # still running
-            except ProcessLookupError:
-                pass
-            except (OSError, OverflowError, ValueError):
-                continue
+        if not (own and pid == os.getpid()) and not _owner_gone(directory, name, pid, token):
+            continue  # a live plugin process's (this one's own, while its step runs)
         side = os.path.join(directory, f"{name}.{pid}.{token}{SIDE_SUFFIX}")
         journal = _journal_path(side)
         _unlink_quietly(journal + JOURNAL_NEW)  # a journal write that never finished

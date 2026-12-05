@@ -3570,6 +3570,197 @@ class SignOutTests(unittest.TestCase):
                         self.assertEqual(fh.read(), later)
                     self.assertEqual(os.path.exists(side), order != "path later")
 
+    def test_a_record_a_previous_run_left_aside_goes_back_by_itself(self):
+        # A previous plugin process stopped midway, the record it displaced still
+        # being written at the next start (or the lock held then by another plugin
+        # process, or found first by a record step of this one): it goes back by
+        # itself once it can, not only when another record step happens to run.
+        import fcntl
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+        swap = lambda p, check: proton_client._swap_in_record(p, b'{"w": "mine"}', check)
+        real_settled = proton_client._settled_record
+        for found in ("at startup, still being written", "at startup, the lock held",
+                      "by a record step, still being written"):
+            with self.subTest(found=found):
+                for name in leftovers():
+                    os.unlink(os.path.join(self.record_dir, name))
+                theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+                proton_client._retry_set_aside = lambda path: None
+                self.stopped_midway(path, swap)
+                proton_client._retry_set_aside = self._retry
+                self.assertNotIn(path, proton_client._RETRYING)  # only what follows starts it
+                writing = [True] if "written" in found else []
+                held = None
+                if "lock held" in found:
+                    held = os.open(os.path.join(os.environ["XDG_RUNTIME_DIR"], proton_client.RECOVERY_LOCK),
+                                   os.O_RDWR | os.O_CREAT, 0o600)
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                settled = lambda *a, **k: False if writing else real_settled(*a, **k)
+                with mock.patch.object(proton_client, "RETRY_DELAYS", (0.05,)), \
+                        mock.patch.object(proton_client, "_settled_record", settled):
+                    if found.startswith("at startup"):
+                        proton_client._recover_side_records(path)
+                    else:
+                        self.assertFalse(proton_client._take_out_record(path, lambda d, m: True))
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), b'{"w": "mine"}')  # kept aside for now
+                    self.assertEqual(len(leftovers()), 2)
+                    writing.clear()
+                    if held is not None:
+                        os.close(held)
+                    deadline = time.monotonic() + 10
+                    while (leftovers() or path in proton_client._RETRYING) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), theirs)
+                self.assertEqual(leftovers(), [])
+                self.assertNotIn(path, proton_client._RETRYING)
+
+    def test_a_record_another_plugin_process_left_aside_goes_back_once_it_has_gone(self):
+        # Another plugin process holds a record set aside, then goes without
+        # putting it back (killed, say): it is put back by itself here. While
+        # that process runs, its record is never touched. A pid of a process that
+        # started after the record was set aside is a pid reused: that record
+        # goes back too.
+        import subprocess
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+        swap = lambda p, check: proton_client._swap_in_record(p, b'{"w": "mine"}', check)
+        for case in ("it goes", "its pid reused"):
+            with self.subTest(case=case):
+                for name in leftovers():
+                    os.unlink(os.path.join(self.record_dir, name))
+                theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+                proton_client._retry_set_aside = lambda path: None
+                self.stopped_midway(path, swap)
+                proton_client._retry_set_aside = self._retry
+                self.assertNotIn(path, proton_client._RETRYING)
+                other = subprocess.Popen(["sleep", "30"])
+                self.addCleanup(lambda: (other.kill(), other.wait()))
+                for name in leftovers():
+                    parts = name.split(".")
+                    parts[-3] = str(other.pid)
+                    os.rename(os.path.join(self.record_dir, name), os.path.join(self.record_dir, ".".join(parts)))
+                started_after = proton_client._started_after
+                reused = [False]
+                with mock.patch.object(proton_client, "RETRY_DELAYS", (0.05,)), \
+                        mock.patch.object(proton_client, "_started_after",
+                                          lambda pid, when: reused[0] or started_after(pid, when)):
+                    proton_client._recover_side_records(path)
+                    time.sleep(0.3)
+                    with open(path, "rb") as fh:
+                        self.assertEqual(fh.read(), b'{"w": "mine"}')  # its process runs: untouched
+                    self.assertEqual(len(leftovers()), 2)
+                    self.assertIn(path, proton_client._RETRYING)  # watched
+                    if case == "it goes":
+                        other.kill()
+                        other.wait()
+                    else:
+                        reused[0] = True
+                    deadline = time.monotonic() + 10
+                    while (leftovers() or path in proton_client._RETRYING) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), theirs)
+                self.assertEqual(leftovers(), [])
+                other.kill()
+                other.wait()
+        # This process's own pid, on a record a previous one set aside (after a
+        # reboot): put back at startup, while this process's own stays.
+        proton_client._retry_set_aside = lambda path: None
+        for previous in (True, False):
+            with self.subTest(case="this process's pid", previous=previous):
+                theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+                self.stopped_midway(path, swap)
+                for name in leftovers():
+                    parts = name.split(".")
+                    parts[-3] = str(os.getpid())
+                    os.rename(os.path.join(self.record_dir, name), os.path.join(self.record_dir, ".".join(parts)))
+                with mock.patch.object(proton_client, "_started_after", lambda pid, when: previous):
+                    proton_client._recover_side_records(path)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), theirs if previous else b'{"w": "mine"}')
+                self.assertEqual(len(leftovers()), 0 if previous else 2)
+                for name in leftovers():
+                    os.unlink(os.path.join(self.record_dir, name))
+
+    def test_a_process_is_told_from_one_that_reused_its_pid_by_its_start(self):
+        import subprocess
+        self.assertFalse(proton_client._started_after(os.getpid(), time.time_ns()))
+        self.assertTrue(proton_client._started_after(os.getpid(), 0))
+        before = time.time_ns() - 5 * 10**9
+        other = subprocess.Popen(["sleep", "30"])
+        try:
+            self.assertTrue(proton_client._started_after(other.pid, before))
+            self.assertFalse(proton_client._started_after(other.pid, time.time_ns()))
+        finally:
+            other.kill()
+            other.wait()
+        self.assertFalse(proton_client._started_after(other.pid, 0))  # gone: cannot be told
+
+    def test_the_put_back_retry_rides_out_errors_and_logs_a_lasting_state_once(self):
+        import errno
+        import threading
+        from unittest import mock
+        path = os.path.join(self.record_dir, "connection_persistence.json")
+        leftovers = lambda: sorted(n for n in os.listdir(self.record_dir) if n.endswith((".tmp", ".journal")))
+        proton_client._retry_set_aside = self._retry
+        wait = lambda: [time.sleep(0.05) for _ in iter(lambda: path in proton_client._RETRYING
+                                                       and time.monotonic() < deadline, False)]
+        # A record that cannot be put back (no journal): one warning, however many tries.
+        stuck = f"{path}.{self.dead_pid()}.{'ab' * 8}{proton_client.SIDE_SUFFIX}"
+        with open(stuck, "wb") as fh:
+            fh.write(b'{"x": 1}')
+        with mock.patch.object(proton_client, "RETRY_DELAYS", (0.02,)), \
+                self.assertLogs("proton-for-omarchy", "WARNING") as logs:
+            proton_client._retry_set_aside(path)
+            time.sleep(0.5)
+            proton_client.log.warning("marker")
+            os.unlink(stuck)
+            deadline = time.monotonic() + 10
+            wait()
+        self.assertEqual(sum("no journal" in line for line in logs.output), 1)
+        self.assertNotIn(path, proton_client._RETRYING)
+        # An error listing or locking: tried again, not given up.
+        theirs = self.foreign_record("aaaaaaaa-0000-0000-0000-000000000001")
+        self.stopped_midway(path, lambda p, check: proton_client._swap_in_record(p, b'{"w": "mine"}', check))
+        real_lock, real_groups = proton_client._lock_records, proton_client._set_aside_groups
+        fails = {"lock": 1, "list": 1}
+
+        def lock(wait):
+            if fails["lock"]:
+                fails["lock"] -= 1
+                raise OSError(errno.EMFILE, "too many open files")
+            return real_lock(wait)
+
+        def groups(p):
+            if fails["list"] and threading.current_thread().name == "record-put-back":
+                fails["list"] -= 1
+                return None
+            return real_groups(p)
+        with mock.patch.object(proton_client, "RETRY_DELAYS", (0.02,)), \
+                mock.patch.object(proton_client, "_lock_records", lock), \
+                mock.patch.object(proton_client, "_set_aside_groups", groups):
+            proton_client._retry_set_aside(path)
+            deadline = time.monotonic() + 10
+            wait()
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), theirs)
+        self.assertEqual(leftovers(), [])
+        self.assertEqual(fails, {"lock": 0, "list": 0})
+        # Nowhere to keep the lock: the retry ends, and can be started again.
+        self.stopped_midway(path, lambda p, check: proton_client._swap_in_record(p, b'{"w": "mine"}', check))
+        with mock.patch.object(proton_client, "RETRY_DELAYS", (0.02,)), \
+                mock.patch.object(proton_client, "_lock_records", lambda wait: -1):
+            proton_client._retry_set_aside(path)
+            deadline = time.monotonic() + 10
+            wait()
+        self.assertNotIn(path, proton_client._RETRYING)
+        self.assertEqual(len(leftovers()), 2)
+
     def test_a_record_left_aside_by_a_step_goes_back_by_itself(self):
         # The plugin's record went in and the displaced one is still being
         # written when the step gives up: it goes back by itself once whole, not

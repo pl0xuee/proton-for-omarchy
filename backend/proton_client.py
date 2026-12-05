@@ -135,15 +135,60 @@ TUNNEL_DEVICE = "proton0"
 SYS_NET = "/sys/class/net"
 
 
-def _tunnel_device_up() -> bool:
-    """Whether proton0 is there; if that cannot be told (a read error), it may be."""
+PROC_SELF_NET_NS = "/proc/self/ns/net"
+# The host's network namespace has this fixed inode number on kernels that number
+# their initial namespaces (NET_NS_INIT_INO); on older ones it has none.
+HOST_NET_NAMESPACE = f"net:[{0xEFFFFFF9}]"
+
+
+def _host_network_in_view() -> bool:
+    """Whether /sys/class/net shows the host's network devices: it shows those of
+    this process's network namespace, while NetworkManager, reached over the
+    system bus, is the host's whatever namespace a process is in. Proven by the
+    host's fixed namespace number, or, on a kernel without one, by sharing the
+    namespace of this user's session (its oldest process in view) from the host's
+    own process namespace. Anything else is unproven."""
     try:
-        os.lstat(os.path.join(SYS_NET, TUNNEL_DEVICE))
-    except (FileNotFoundError, NotADirectoryError):
-        return False
+        mine = os.readlink(PROC_SELF_NET_NS)
     except OSError:
+        return False
+    if mine == HOST_NET_NAMESPACE:
         return True
-    return True
+    if _host_processes_out_of_view():
+        return False
+    uid, me = os.getuid(), os.getpid()
+    try:
+        pids = sorted(int(name) for name in os.listdir(PROC) if name.isdigit())
+    except OSError:
+        return False
+    for pid in pids:
+        if pid == me:
+            continue
+        try:
+            if os.stat(os.path.join(PROC, str(pid))).st_uid != uid:
+                continue
+            session = os.readlink(os.path.join(PROC, str(pid), "ns", "net"))
+        except OSError:
+            continue  # gone, or not readable (systemd --user is not dumpable)
+        return session == mine
+    return False
+
+
+def _net_devices() -> list[str] | None:
+    """The host's network device names, or None when they cannot be told (not in
+    view from here, no sysfs, a read error): then any of them may be there."""
+    if not _host_network_in_view():
+        return None
+    try:
+        return os.listdir(SYS_NET)
+    except OSError:
+        return None
+
+
+def _tunnel_device_up() -> bool:
+    """Whether proton0 is there; if that cannot be told, it may be."""
+    names = _net_devices()
+    return names is None or TUNNEL_DEVICE in names
 
 
 # Proton's kill switch is one set of NetworkManager connections shared by every
@@ -154,7 +199,10 @@ OTHER_CLIENT_NAMES = frozenset({"protonvpn-app", "protonvpn"})  # the official a
 OTHER_CLIENT_MODULES = {"proton.vpn.app": "protonvpn-app", "proton.vpn.cli": "protonvpn"}
 PROC = "/proc"
 PROC_MOUNTS = "/proc/self/mounts"
-PROC_SELF_STATUS = "/proc/self/status"
+PROC_SELF_PID_NS = "/proc/self/ns/pid"
+# The kernel's own PID namespace, the host's, has this fixed inode number
+# (PROC_PID_INIT_INO); every other one, a sandbox's or a container's, has another.
+HOST_PID_NAMESPACE = f"pid:[{0xEFFFFFFC}]"
 CMDLINE_MAX_BYTES = 65536
 CMDLINE_MAX_ARGS = 256
 
@@ -226,19 +274,16 @@ def _processes_hidden() -> bool:
         return True
 
 
-def _in_nested_pid_namespace() -> bool:
-    """Whether this process runs in a PID namespace of its own (a sandbox): then
-    the host's other processes, any Proton client among them, are out of view.
-    One that cannot be told is taken as such."""
+def _host_processes_out_of_view() -> bool:
+    """Whether the host's processes may be out of view: unless this process is in
+    the host's own PID namespace, a sandbox or container shows only its own (its
+    /proc can look complete, NSpid a single entry). A /proc that belongs to
+    another namespace than this process's has no /proc/self, and one that cannot
+    be read cannot prove anything either: both count as out of view."""
     try:
-        with open(PROC_SELF_STATUS, "rb") as fh:
-            status = fh.read(1 << 16).decode("ascii", "replace")
+        return os.readlink(PROC_SELF_PID_NS) != HOST_PID_NAMESPACE
     except OSError:
         return True
-    for line in status.splitlines():
-        if line.startswith("NSpid:"):
-            return len(line.split()) != 2
-    return False  # a kernel without PID namespaces
 
 
 def _other_client_running() -> bool:
@@ -249,7 +294,7 @@ def _other_client_running() -> bool:
     CLI command is compared in memory; nothing is logged or kept."""
     me = str(os.getpid())
     uid = os.getuid()
-    if _processes_hidden() or _in_nested_pid_namespace():
+    if _processes_hidden() or _host_processes_out_of_view():
         return True  # another user's client cannot be seen: one may be running
     try:
         entries = os.listdir(PROC)
@@ -308,6 +353,7 @@ PROTECTION_DEVICE_PREFIXES = ("pvpnksintrf", "pvpnrouteintrf", "ipv6leakintrf")
 # (Proton's routed kill switch is there only while a connection is set up or up,
 # and its IPv6 leak protection is never permanent).
 PERMANENT_KILL_SWITCH_DEVICE = "pvpnksintrf1"
+KILL_SWITCH_DEVICE_PREFIXES = ("pvpnksintrf", "pvpnrouteintrf")  # the kill switch itself, not IPv6
 # Proton's connection record is a few hundred bytes; a read that catches it being
 # written is tried again a few times before ownership counts as unknown.
 OWN_WRITE_KEY = "proton_for_omarchy_write"  # a random value in the plugin's own ownerless record
@@ -339,11 +385,8 @@ def _this_boot(written_ns) -> bool:
 
 
 def _protections_in_place() -> bool:
-    try:
-        names = os.listdir(SYS_NET)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
+    names = _net_devices()
+    if names is None:
         return True  # cannot be told: they may be
     return any(name.startswith(PROTECTION_DEVICE_PREFIXES) for name in names)
 
@@ -356,11 +399,8 @@ def _protections_unexplained(kill_switch_setting) -> bool:
     connecting or not, brings up the same ones. Only the full permanent one,
     while this user's setting is Permanent, is accounted for: it comes back with
     every boot and before any connection. Anything that cannot be read counts."""
-    try:
-        names = os.listdir(SYS_NET)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
+    names = _net_devices()
+    if names is None:
         return True
     try:
         permanent = kill_switch_setting is not None and int(kill_switch_setting) == 2
@@ -588,8 +628,24 @@ class _SharedProtections:
         if verdict is True:
             return "client"
         if verdict is False:
-            return "own"
+            # The record names the plugin's connection, which proves that
+            # connection, not the devices: with the Kill Switch Off, Proton keeps a
+            # kill switch only while a connection is being set up or switched, so
+            # one still in place may be another Linux user's.
+            return "unknown" if self._kill_switch_off_but_on() else "own"
         return "unknown" if self._unexplained() else None
+
+    def _kill_switch_off_but_on(self) -> bool:
+        try:
+            off = self.kill_switch_setting is not None and int(self.kill_switch_setting) == 0
+        except (TypeError, ValueError):
+            off = False
+        if not off:
+            return False
+        names = _net_devices()
+        if names is None:
+            return True
+        return any(name.startswith(KILL_SWITCH_DEVICE_PREFIXES) for name in names)
 
     def _record_verdict(self):
         """True: the record names another client's connection of this boot (or
@@ -723,7 +779,9 @@ class _SharedProtections:
         if not connection_id:
             return ending and self._another_client_involved()
         if self._persistence is None:
-            return False
+            # No record to go by (another library version): whether another
+            # connection took over cannot be told while another client is active.
+            return _another_client_active()
         before = entry["record"] if entry is not None else None
         removed = entry is not None and entry["removed"]
         others = before is not None and before[0] == "valid" and bool(before[1]) \
@@ -1063,6 +1121,8 @@ class _LoginTunnelGuard:
         self.settled = False   # ... and then Disconnected: Proton's tear-down is over
         self.in_connect = True  # the connect that installed it has not returned yet
         self.kill_switch_on = False  # Proton turned the kill switch on for this connection
+        self.own_protections = False  # ... at least once: what is in place may be its own from then on
+        self.unverified: Callable[[], bool] | None = None  # protections in place nobody can be shown to own
         self._activation = None  # NetworkManager's answer to this connection's activation
         self._answer_deadline: float | None = None
         self._context = getattr(states_module, "StateContext", None)
@@ -1078,6 +1138,11 @@ class _LoginTunnelGuard:
         if self._activation is not None:
             return False  # NetworkManager is still answering: proton0 may be this connection's
         if _another_client_active():
+            self.tripped = True
+        elif not self.own_protections and self.unverified is not None and self.unverified():
+            # Protections that appeared since connect at login checked (another
+            # Linux user's client, say): until this connection has turned on its
+            # own, whatever is in place is someone else's.
             self.tripped = True
         return self.tripped
 
@@ -1233,7 +1298,7 @@ class _GuardedKillSwitch:
         if await self._guard.stand_down():
             return None
         result = await self._inner.enable(*args, **kwargs)
-        self._guard.kill_switch_on = True
+        self._guard.kill_switch_on = self._guard.own_protections = True
         return result
 
     async def disable(self, *args, **kwargs):
@@ -3466,6 +3531,8 @@ class ProtonClient:
             self._require_no_tunnel()
             await self._wait_for_network(logical.name)
             self._require_no_tunnel()
+        else:
+            self._require_no_unknown_tunnel()
         refresher = self.api.refresher
 
         async def prepare():
@@ -3489,6 +3556,9 @@ class ProtonClient:
         self._release_login_guard()
         guard = _LoginTunnelGuard(self.mods.get("states")) if wait_for_network else None
         if guard is not None:
+            shared = getattr(self, "protections", None)
+            if shared is not None:
+                guard.unverified = lambda: shared._protections_owner() in ("client", "unknown")
             guard.install(self.connector)
             self._login_guard = guard
         # Connecting from the panel while following another client's connection
@@ -3560,6 +3630,19 @@ class ProtonClient:
                                 data.get("errorMessage") or "The VPN connection failed")
         _write_owned_id(_connection_id(self.connector.current_connection))
         return {"server": logical.name}
+
+    def _require_no_unknown_tunnel(self) -> None:
+        """Connecting from the panel replaces the connection the connector knows
+        (the plugin's own, or this user's other client's, by Proton's record), but
+        never a tunnel on proton0 that nothing on record names: another Linux
+        user's or root's, or one still being set up. Taking proton0 over would
+        also take over that tunnel's host-wide kill switch."""
+        if self.connector.is_connection_active:
+            return
+        names = _net_devices()
+        if names is not None and TUNNEL_DEVICE in names:
+            raise ProtocolError("already_connected",
+                                "Another Proton VPN tunnel is up: disconnect it where it was started")
 
     def _require_no_tunnel(self) -> None:
         """Connect at login only into no tunnel at all: neither one this process's
@@ -3790,75 +3873,86 @@ class ProtonClient:
             and bool(self.connector.is_connection_active)
         active = bool(self.connector.is_connection_active) and not adopted
         connected = bool(self.connector.is_connected) and not adopted
-        st = settings.features.split_tunneling
-        needs_disconnect = False
-        reconnect_keys: set[str] = {key} if key in RECONNECT_KEYS else set()
+        def change(settings, active: bool) -> tuple[bool, set[str]]:
+            """The change itself, on these settings: whether it needs the
+            plugin's connection down first, and what needs a reconnect."""
+            st = settings.features.split_tunneling
+            needs_disconnect = False
+            reconnect_keys: set[str] = {key} if key in RECONNECT_KEYS else set()
 
-        if key == "recommended":
-            # Proton's own shipped defaults for this plan. Saved DNS servers and
-            # split tunneling rules are kept but switched off, so nothing is lost.
-            d = self._default_settings(type(settings), tier)
-            before = (settings.protocol, settings.ipv6, bool(settings.custom_dns.enabled))
-            if d.protocol in [p["key"] for p in self.protocols()]:
-                settings.protocol = d.protocol
-            if int(settings.killswitch) != int(d.killswitch) and active:
-                needs_disconnect = True
-            settings.killswitch = d.killswitch
-            settings.ipv6 = d.ipv6
-            # Telemetry and crash reports are privacy choices: never re-enable them here.
-            for attr in ("netshield", "moderate_nat", "vpn_accelerator", "port_forwarding"):
-                setattr(settings.features, attr, getattr(d.features, attr))
-            _set_custom_dns(settings, self.mods["CustomDNS"], False, settings.custom_dns.ip_list)
-            st.enabled = False
-            after = (settings.protocol, settings.ipv6, False)
-            reconnect_keys = {k for k, b, a in zip(("protocol", "ipv6", "custom_dns"), before, after) if b != a}
-        elif key == "netshield":
-            if type(value) is not int or value not in (0, 1, 2):
-                raise ProtocolError("bad_param", "NetShield must be 0, 1 or 2")
-            settings.features.netshield = self.mods["NetShield"](value)
-        elif key in BOOL_FEATURE_KEYS:
-            setattr(settings.features, BOOL_FEATURE_KEYS[key], self._bool(value))
-        elif key in ("ipv6", "anonymous_crash_reports", "telemetry"):
-            setattr(settings, key, self._bool(value))
-        elif key == "protocol":
-            keys = [p["key"] for p in self.protocols()]
-            if value not in keys:
-                raise ProtocolError("bad_param", "That protocol is not available on this system")
-            settings.protocol = value
-        elif key == "killswitch":
-            if type(value) is not int or value not in (0, 1, 2):
-                raise ProtocolError("bad_param", "Kill switch must be 0, 1 or 2")
-            if value > 0 and st.enabled:
-                if not resolve_conflict:
-                    raise ProtocolError("conflict_split_tunneling",
-                                        "Kill Switch cannot run with Split Tunneling")
-                st.enabled = False
-            if int(settings.killswitch) != value and active:
-                needs_disconnect = True
-            settings.killswitch = value
-        elif key == "custom_dns":
-            enabled, entries = self._custom_dns(value)
-            _set_custom_dns(settings, self.mods["CustomDNS"], enabled, entries)
-        elif key == "split_tunneling":
-            enabled = self._apply_split_tunneling(st, value)
-            if enabled and int(settings.killswitch) > 0:
-                if not resolve_conflict:
-                    raise ProtocolError("conflict_kill_switch", "Split Tunneling cannot run with Kill Switch on")
-                settings.killswitch = 0
-                if active:
+            if key == "recommended":
+                # Proton's own shipped defaults for this plan. Saved DNS servers and
+                # split tunneling rules are kept but switched off, so nothing is lost.
+                d = self._default_settings(type(settings), tier)
+                before = (settings.protocol, settings.ipv6, bool(settings.custom_dns.enabled))
+                if d.protocol in [p["key"] for p in self.protocols()]:
+                    settings.protocol = d.protocol
+                if int(settings.killswitch) != int(d.killswitch) and active:
                     needs_disconnect = True
-            if enabled and not self.connector.is_split_tunneling_available:
-                raise ProtocolError("daemon_missing",
-                                    "Split Tunneling needs proton.VPN.service: "
-                                    "sudo systemctl enable --now proton.VPN.service")
-        else:
-            raise ProtocolError("bad_param", "Unknown setting")
+                settings.killswitch = d.killswitch
+                settings.ipv6 = d.ipv6
+                # Telemetry and crash reports are privacy choices: never re-enable them here.
+                for attr in ("netshield", "moderate_nat", "vpn_accelerator", "port_forwarding"):
+                    setattr(settings.features, attr, getattr(d.features, attr))
+                _set_custom_dns(settings, self.mods["CustomDNS"], False, settings.custom_dns.ip_list)
+                st.enabled = False
+                after = (settings.protocol, settings.ipv6, False)
+                reconnect_keys = {k for k, b, a in zip(("protocol", "ipv6", "custom_dns"), before, after) if b != a}
+            elif key == "netshield":
+                if type(value) is not int or value not in (0, 1, 2):
+                    raise ProtocolError("bad_param", "NetShield must be 0, 1 or 2")
+                settings.features.netshield = self.mods["NetShield"](value)
+            elif key in BOOL_FEATURE_KEYS:
+                setattr(settings.features, BOOL_FEATURE_KEYS[key], self._bool(value))
+            elif key in ("ipv6", "anonymous_crash_reports", "telemetry"):
+                setattr(settings, key, self._bool(value))
+            elif key == "protocol":
+                keys = [p["key"] for p in self.protocols()]
+                if value not in keys:
+                    raise ProtocolError("bad_param", "That protocol is not available on this system")
+                settings.protocol = value
+            elif key == "killswitch":
+                if type(value) is not int or value not in (0, 1, 2):
+                    raise ProtocolError("bad_param", "Kill switch must be 0, 1 or 2")
+                if value > 0 and st.enabled:
+                    if not resolve_conflict:
+                        raise ProtocolError("conflict_split_tunneling",
+                                            "Kill Switch cannot run with Split Tunneling")
+                    st.enabled = False
+                if int(settings.killswitch) != value and active:
+                    needs_disconnect = True
+                settings.killswitch = value
+            elif key == "custom_dns":
+                enabled, entries = self._custom_dns(value)
+                _set_custom_dns(settings, self.mods["CustomDNS"], enabled, entries)
+            elif key == "split_tunneling":
+                enabled = self._apply_split_tunneling(st, value)
+                if enabled and int(settings.killswitch) > 0:
+                    if not resolve_conflict:
+                        raise ProtocolError("conflict_kill_switch", "Split Tunneling cannot run with Kill Switch on")
+                    settings.killswitch = 0
+                    if active:
+                        needs_disconnect = True
+                if enabled and not self.connector.is_split_tunneling_available:
+                    raise ProtocolError("daemon_missing",
+                                        "Split Tunneling needs proton.VPN.service: "
+                                        "sudo systemctl enable --now proton.VPN.service")
+            else:
+                raise ProtocolError("bad_param", "Unknown setting")
+            return needs_disconnect, reconnect_keys
+
+        needs_disconnect, reconnect_keys = change(settings, active)
 
         if needs_disconnect:
             if not force_disconnect:
                 raise ProtocolError("requires_disconnect", "Disconnect to change the Kill Switch")
             await self.disconnect()
             active = connected = False
+            # The disconnect can take a while: the change goes onto the file as the
+            # official app or CLI left it by now, never over what they saved meanwhile.
+            self._forget_cached_settings()
+            settings = await self.api.load_settings()
+            change(settings, active)
 
         if protections is not None:
             protections.take_held()  # only what this save leaves undone

@@ -327,10 +327,10 @@ Item {
   function notify(title, body, urgent) {
     if (!setting("showNotifications", true)) return
     // Sent by the backend over D-Bus: the text (a server name, for example) never
-    // appears in process arguments. With connection history off, notifications are
-    // transient, so they stay out of the shell's notification history too.
+    // appears in process arguments. They are always transient, so they stay out of
+    // the shell's notification history.
     request("notify", { title: Model.sanitizeText(title, 80), body: Model.sanitizeText(body, 200),
-                        urgent: !!urgent, transient: !historyWanted }, function(ok, data, error) {
+                        urgent: !!urgent }, function(ok, data, error) {
       if (!ok) console.warn("proton-for-omarchy: notification not shown:", error && error.code ? error.code : "")
     })
   }
@@ -449,7 +449,9 @@ Item {
     if (gen !== undefined && gen !== _startupGen) return  // a queued retry from before a cancel
     if (startupConnect === "off" || !loggedIn || (realState !== "disconnected" && realState !== "error")) { _startupConnecting = false; return }
     _startupAttempts++
-    var last = startupConnect === "last" && recents.length > 0 && !_startupUseFastest ? recents[0] : null
+    // With history off (or its deletion pending) there is no last server to use.
+    var last = startupConnect === "last" && historyWanted && !historyClearPending && recents.length > 0
+               && !_startupUseFastest ? recents[0] : null
     var target = last ? last.target : { targetType: "fastest" }
     var label = last ? last.label : strings.t("home.fastest", "Fastest server")
     _startupConnecting = true

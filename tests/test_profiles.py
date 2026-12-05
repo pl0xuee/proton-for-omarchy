@@ -41,6 +41,26 @@ class ProfileStoreTests(unittest.TestCase):
         store.toggle_favorite("x", {"targetType": "server", "serverName": "CH#1"})
         self.assertEqual(sorted(os.listdir(os.path.dirname(self.path))), ["state.json", "state.json.lock"])
 
+    def test_temp_copies_are_named_after_the_state_file_and_swept(self):
+        # A crashed save leaves a full copy (history included): the README's
+        # `rm -f …state.json*` must match it, and clearing history removes it.
+        import fnmatch
+        from unittest import mock
+        store = ProfileStore(self.path)
+        made = []
+        real = os.replace
+        with mock.patch("os.replace", side_effect=lambda a, b: (made.append(os.path.basename(a)), real(a, b))):
+            store.toggle_favorite("x", {"targetType": "server", "serverName": "CH#1"})
+        self.assertTrue(made and all(fnmatch.fnmatch(n, "state.json*") for n in made), made)
+        directory = os.path.dirname(self.path)
+        for name in ("state.json.tmp-crashed", ".proton-for-omarchy-old.tmp"):  # current, older versions
+            with open(os.path.join(directory, name), "w") as fh:
+                fh.write('{"history": []}')
+        store.clear_history()
+        left = sorted(os.listdir(directory))
+        self.assertNotIn("state.json.tmp-crashed", left)
+        self.assertNotIn(".proton-for-omarchy-old.tmp", left)
+
     def test_corrupt_file_recovers(self):
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, "w") as fh:
@@ -212,6 +232,23 @@ class ProfileStoreTests(unittest.TestCase):
                 store.delete_profile(entry["id"])  # not a silent "not found"
             self.assertEqual(ctx.exception.code, "state_unreadable")
         self.assertEqual(len(ProfileStore(self.path).favorites), 1)
+
+    def test_history_left_on_disk_is_never_shown_while_off_or_pending(self):
+        # History another backend turned off (or whose deletion has not finished)
+        # may still be in the file: it is neither listed nor used as "last server".
+        entry = {"label": "CH", "key": "country:CH", "target": {"targetType": "country", "country": "CH"}}
+        os.makedirs(os.path.dirname(self.path))
+        for enabled in (False, True):
+            with self.subTest(historyEnabled=enabled):
+                with open(self.path, "w") as fh:
+                    json.dump({"recents": [entry], "historyEnabled": enabled,
+                               "history": [{"server": "CH#1", "start": 1700000000, "end": 1700000100}]}, fh)
+                store = ProfileStore(self.path)
+                if enabled:
+                    self.assertEqual(len(store.snapshot()["recents"]), 1)
+                    store.mark_history_clear_pending()
+                snap = store.snapshot()
+                self.assertEqual((snap["recents"], snap["history"]), ([], []))
 
     def test_unavailable_store_is_safe(self):
         store = ProfileStore.unavailable(self.path)

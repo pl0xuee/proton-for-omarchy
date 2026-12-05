@@ -33,7 +33,11 @@ LOCK_TIMEOUT = 5.0  # seconds to wait for another bridge's change to finish
 MAX_BACKUPS = 5  # .corrupt, .corrupt.1 ... .corrupt.4
 _VERSION_RE = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$")
 _COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
-_TEMP_PREFIX, _TEMP_SUFFIX = ".proton-for-omarchy-", ".tmp"
+# Temp copies are named after the state file ("<state file>.tmp-XXXX"), so the
+# README's `rm -f ~/.config/omarchy/proton-for-omarchy-state.json*` removes any a
+# crash left behind. Older versions used ".proton-for-omarchy-XXXX.tmp": still swept.
+_TEMP_INFIX = ".tmp-"
+_LEGACY_TEMP_PREFIX, _LEGACY_TEMP_SUFFIX = ".proton-for-omarchy-", ".tmp"
 
 
 def _safe_ts(value: Any) -> int:
@@ -366,7 +370,9 @@ class ProfileStore:
         except OSError as exc:
             raise ProtocolError("save_failed", "Could not delete an old copy of the history") from exc
         for name in names:
-            if not (name.startswith(_TEMP_PREFIX) and name.endswith(_TEMP_SUFFIX)):
+            ours = name.startswith(os.path.basename(self.path) + _TEMP_INFIX)
+            legacy = name.startswith(_LEGACY_TEMP_PREFIX) and name.endswith(_LEGACY_TEMP_SUFFIX)
+            if not (ours or legacy):
                 continue
             path = os.path.join(directory, name)
             try:
@@ -463,7 +469,7 @@ class ProfileStore:
                               "historyEnabled": self.history_allowed,
                               "historyChangedNs": self.history_changed_ns},
                              indent=1, ensure_ascii=False)
-        fd, tmp = tempfile.mkstemp(prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX, dir=directory)
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(self.path) + _TEMP_INFIX, dir=directory)
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -482,8 +488,12 @@ class ProfileStore:
     # --- operations --------------------------------------------------------
 
     def snapshot(self) -> dict:
-        return {"favorites": list(self.favorites), "recents": list(self.recents),
-                "history": list(self.history), "historyClearPending": self.history_clear_pending}
+        # With history off, or a deletion still pending, nothing of it is shown or
+        # used (connect at login's "last server" included), even if it is still on disk.
+        hidden = self.history_clear_pending or self.history_allowed is False
+        return {"favorites": list(self.favorites), "recents": [] if hidden else list(self.recents),
+                "history": [] if hidden else list(self.history),
+                "historyClearPending": self.history_clear_pending}
 
     def is_favorite(self, key: str) -> bool:
         return any(f["key"] == key for f in self.favorites)

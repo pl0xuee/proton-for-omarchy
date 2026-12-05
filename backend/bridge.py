@@ -232,7 +232,7 @@ class Bridge:
             return await self.notifier.send(
                 protocol.clean_text(protocol.get_str(p, "title", required=True, max_len=200), 80),
                 protocol.clean_text(protocol.get_str(p, "body", max_len=400), 200),
-                urgent=protocol.get_bool(p, "urgent"), transient=protocol.get_bool(p, "transient"))
+                urgent=protocol.get_bool(p, "urgent"))
         if cmd == "copy_clipboard":
             return await self.copy_clipboard(protocol.get_str(p, "text", required=True, max_len=CLIPBOARD_TOTAL_MAX))
         raise ProtocolError("unknown_command", "Unknown command")

@@ -27,14 +27,13 @@ class Notifier:
             self._bus = await asyncio.wait_for(MessageBus().connect(), TIMEOUT)
         return self._bus
 
-    async def send(self, title: str, body: str, urgent: bool = False, transient: bool = False) -> dict:
+    async def send(self, title: str, body: str, urgent: bool = False) -> dict:
         try:
             from dbus_fast import Message, MessageType, Variant  # noqa: PLC0415
             bus = await self._connect()
-            hints = {"urgency": Variant("y", 2 if urgent else 1)}
-            if transient:
-                # Not kept in the notification history.
-                hints["transient"] = Variant("b", True)
+            # Always transient: the shell keeps other notifications in its own history
+            # file, where a server name would outlast clearing the connection history.
+            hints = {"urgency": Variant("y", 2 if urgent else 1), "transient": Variant("b", True)}
             reply = await asyncio.wait_for(bus.call(Message(
                 destination="org.freedesktop.Notifications",
                 path="/org/freedesktop/Notifications",

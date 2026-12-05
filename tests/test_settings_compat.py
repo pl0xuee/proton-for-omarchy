@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
@@ -57,19 +58,25 @@ class FakeApi:
     def __init__(self, data):
         self.data = data
         self.saved = None
+        # Like Proton's SettingsPersistence: the first load is kept for the process.
+        self._settings_persistence = SimpleNamespace(_settings=None)
 
     def is_user_logged_in(self):
         return True
 
     async def load_settings(self):
+        if self._settings_persistence._settings is not None:
+            return self._settings_persistence._settings
         s = _from_dict(self.data, self.user_tier)
         if hasattr(s, "set_defaults"):
             s.set_defaults(self.user_tier, False)
+        self._settings_persistence._settings = s
         return s
 
     async def save_settings(self, settings):
         self.saved = settings
         self.data = settings.to_dict()  # like the library: the next load reads what was saved
+        self._settings_persistence._settings = settings
 
 
 @unittest.skipIf(Settings is None, "Proton VPN library not installed")
@@ -88,6 +95,23 @@ class SettingsCompatTests(unittest.TestCase):
 
     def run_async(self, coro):
         return asyncio.run(coro)
+
+    def test_a_save_after_a_disconnect_keeps_what_another_client_saved_meanwhile(self):
+        # Changing the Kill Switch while connected disconnects first, which can take
+        # a while; the official app saves NetShield meanwhile. The plugin's save
+        # goes onto the file as it is by then.
+        self.client.connector.is_connection_active = True
+        self.client.connector.is_connected = True
+        api = self.client.api
+
+        async def disconnect():
+            api.data = dict(api.data, features=dict(api.data["features"], netshield=2))
+            self.client.connector.is_connection_active = self.client.connector.is_connected = False
+        self.client.disconnect = disconnect
+        reply = self.run_async(self.client.set_setting("killswitch", 1, True, False))
+        self.assertTrue(reply["disconnected"])
+        self.assertEqual(int(api.saved.killswitch), 1)
+        self.assertEqual(int(api.saved.features.netshield), 2)
 
     def test_reads_saved_settings(self):
         d = self.client._settings_dict(self.run_async(self.client.api.load_settings()))

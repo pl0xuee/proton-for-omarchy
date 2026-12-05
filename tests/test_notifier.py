@@ -43,18 +43,20 @@ class NotifierTests(unittest.TestCase):
 
     def test_sent_over_dbus_with_transient_hint_and_escaped_body(self):
         bus = FakeBus()
-        self.assertEqual(self.send(bus, title="Proton VPN connected", body="SE#1 · <b>A&B</b>",
-                                   transient=True), {"shown": True})
+        self.assertEqual(self.send(bus, title="Proton VPN connected", body="SE#1 · <b>A&B</b>"),
+                         {"shown": True})
         msg = bus.sent[0]
         self.assertEqual((msg.interface, msg.member), ("org.freedesktop.Notifications", "Notify"))
         self.assertEqual(msg.body[4], "SE#1 · &lt;b&gt;A&amp;B&lt;/b&gt;")
         self.assertTrue(msg.body[6]["transient"].value)
 
-    def test_not_transient_when_history_is_on(self):
+    def test_transient_even_with_history_on(self):
+        # The shell's own notification history would keep the server name after the
+        # plugin's connection history is cleared.
         bus = FakeBus()
         self.send(bus, title="t", body="b", urgent=True)
         hints = bus.sent[0].body[6]
-        self.assertNotIn("transient", hints)
+        self.assertTrue(hints["transient"].value)
         self.assertEqual(hints["urgency"].value, 2)
 
     def test_failure_is_reported(self):

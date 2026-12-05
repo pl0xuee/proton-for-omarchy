@@ -257,11 +257,14 @@ class SignOutTests(unittest.TestCase):
             fh.write("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
         self._mounts = getattr(proton_client, "PROC_MOUNTS", None)
         proton_client.PROC_MOUNTS = self.mounts
-        self.status = os.path.join(self.tmp.name, "status")  # stands in for /proc/self/status
-        with open(self.status, "w") as fh:
-            fh.write("Name:\tpython3\nPid:\t4000\nNSpid:\t4000\n")
-        self._status = getattr(proton_client, "PROC_SELF_STATUS", None)
-        proton_client.PROC_SELF_STATUS = self.status
+        self.pid_ns = os.path.join(self.tmp.name, "pid_ns")  # stands in for /proc/self/ns/pid
+        os.symlink("pid:[4026531836]", self.pid_ns)  # the host's own
+        self._pid_ns = getattr(proton_client, "PROC_SELF_PID_NS", None)
+        proton_client.PROC_SELF_PID_NS = self.pid_ns
+        self.net_ns = os.path.join(self.tmp.name, "net_ns")  # stands in for /proc/self/ns/net
+        os.symlink("net:[4026531833]", self.net_ns)  # the host's own
+        self._net_ns = getattr(proton_client, "PROC_SELF_NET_NS", None)
+        proton_client.PROC_SELF_NET_NS = self.net_ns
         self.settings = os.path.join(self.tmp.name, "settings.json")
         with open(self.settings, "w") as fh:
             fh.write('{"killswitch": 1}')
@@ -292,8 +295,10 @@ class SignOutTests(unittest.TestCase):
             proton_client.PROC = self._proc
         if self._mounts is not None:
             proton_client.PROC_MOUNTS = self._mounts
-        if self._status is not None:
-            proton_client.PROC_SELF_STATUS = self._status
+        if self._pid_ns is not None:
+            proton_client.PROC_SELF_PID_NS = self._pid_ns
+        if self._net_ns is not None:
+            proton_client.PROC_SELF_NET_NS = self._net_ns
         if self._runtime is None:
             os.environ.pop("XDG_RUNTIME_DIR", None)
         else:
@@ -365,6 +370,29 @@ class SignOutTests(unittest.TestCase):
                 asyncio.run(self.client._connect(target, wait_for_network=True))
             self.assertEqual(caught.exception.code, "already_connected")
         self.assertEqual(self.connector.disconnects, 0)
+
+    def test_connecting_from_the_panel_never_takes_over_a_tunnel_nothing_names(self):
+        # proton0 up with no connection on record (another Linux user's, root's, or
+        # one still being set up): connecting would take it, and its host-wide kill
+        # switch, over.
+        from unittest import mock
+        logical = SimpleNamespace(name="CH#1")
+        target = {"targetType": "fastest", "features": []}
+        open(os.path.join(self.sys_net, "proton0"), "w").close()
+        with mock.patch.object(ProtonClient, "_resolve", return_value=(logical, target)):
+            with self.assertRaises(ProtocolError) as caught:
+                asyncio.run(self.client._connect(target))
+        self.assertEqual(caught.exception.code, "already_connected")
+        self.assertEqual(self.connector.disconnects, 0)
+        # A connection the connector knows (this user's, by Proton's record) may be replaced.
+        self.up("app-tunnel", ours=False)
+        self.client._require_no_unknown_tunnel()
+        self.connector.current_connection, self.connector.is_connection_active = None, False
+        os.unlink(os.path.join(self.sys_net, "proton0"))
+        self.client._require_no_unknown_tunnel()  # nothing up
+        os.unlink(self.net_ns)
+        os.symlink("net:[4026532755]", self.net_ns)  # devices out of view: proton0 may be up, unseen
+        self.client._require_no_unknown_tunnel()  # NetworkManager is still the judge of what's up there
 
     def test_signing_out_keeps_the_proton_apps_settings_file(self):
         asyncio.run(self.client.logout())
@@ -931,7 +959,14 @@ class SignOutTests(unittest.TestCase):
         self.assertIn("kill switch off", self.real_connector().log)
         # A record of the plugin's own connection is never taken for another client's.
         self.left_behind()
-        self.assertIn("kill switch off", self.real_connector(owned=True).log)
+        self.assertIn("kill switch off", self.real_connector(owned=True, kill_switch=1).log)
+        # ... but with the Kill Switch Off it proves the connection, not a kill
+        # switch still in place: Proton keeps one only while a connection is set
+        # up or switched, so it may be another Linux user's.
+        self.assertEqual(self.real_connector(owned=True, kill_switch=0).log, [])
+        os.unlink(os.path.join(self.sys_net, "pvpnksintrf0"))
+        open(os.path.join(self.sys_net, "ipv6leakintrf0"), "w").close()  # IPv6 protection is kept with it Off
+        self.assertIn("kill switch off", self.real_connector(owned=True, kill_switch=0).log)
 
     def test_a_save_after_another_clients_tunnel_dropped_leaves_its_kill_switch_on(self):
         real = self.real_connector(on_record=True)
@@ -1250,16 +1285,92 @@ class SignOutTests(unittest.TestCase):
         self.assertFalse(proton_client._protections_in_place())
 
     def test_a_sandboxed_bridge_cannot_see_other_clients(self):
-        # In a PID namespace of its own, the host's processes are out of view.
-        for status, hidden in (("NSpid:\t4000\n", False), ("NSpid:\t248498\t2\n", True),
-                               ("Name:\tpython3\n", False), (None, True)):
-            with self.subTest(status=status):
-                if status is None:
-                    os.unlink(self.status)
-                else:
-                    with open(self.status, "w") as fh:
-                        fh.write(status)
+        # Only in the host's own PID namespace are the host's processes in view. A
+        # sandbox or container with a /proc of its own looks complete, and its
+        # NSpid has a single entry (that /proc's view).
+        self.assertEqual(proton_client.HOST_PID_NAMESPACE, "pid:[4026531836]")
+        for target, hidden in (("pid:[4026531836]", False), ("pid:[4026532756]", True),
+                               ("pid:[4026531837]", True), ("net:[4026531836]", True), (None, True)):
+            with self.subTest(target=target):
+                os.unlink(self.pid_ns)
+                if target is not None:
+                    os.symlink(target, self.pid_ns)
                 self.assertEqual(proton_client._other_client_running(), hidden)
+            if target is None:
+                os.symlink("pid:[4026531836]", self.pid_ns)
+        # A regular file in its place (no namespace link) proves nothing either.
+        os.unlink(self.pid_ns)
+        with open(self.pid_ns, "w") as fh:
+            fh.write("pid:[4026531836]")
+        self.assertTrue(proton_client._other_client_running())
+
+    def test_network_devices_out_of_view_may_be_there(self):
+        # /sys/class/net shows this process's network namespace, while NetworkManager
+        # is the host's: devices out of view, or no sysfs at all, may be there.
+        from unittest import mock
+        self.assertEqual(proton_client.HOST_NET_NAMESPACE, "net:[4026531833]")
+        self.assertFalse(proton_client._tunnel_device_up())
+        self.assertFalse(proton_client._protections_in_place())
+        self.assertFalse(proton_client._protections_unexplained(None))
+        os.unlink(self.net_ns)
+        os.symlink("net:[4026532755]", self.net_ns)  # a namespace of its own
+        self.assertTrue(proton_client._tunnel_device_up())
+        self.assertTrue(proton_client._protections_in_place())
+        self.assertTrue(proton_client._protections_unexplained(2))
+        # On a kernel that does not number the host's namespace, sharing the one of
+        # this user's session (its oldest readable process) proves it.
+        session = os.path.join(self.proc, "1500")
+        os.makedirs(os.path.join(session, "ns"))
+        os.makedirs(os.path.join(self.proc, "1400", "ns"))  # not dumpable: link unreadable
+        real_stat, real_readlink = os.stat, os.readlink
+
+        def stat(path, *a, **k):
+            if path in (session, os.path.join(self.proc, "1400")):
+                result = list(real_stat(path))
+                result[4] = os.getuid()
+                return os.stat_result(result)
+            return real_stat(path, *a, **k)
+
+        def readlink(path, *a, **k):
+            if path == os.path.join(self.proc, "1400", "ns", "net"):
+                raise PermissionError(path)
+            return real_readlink(path, *a, **k)
+        with mock.patch.object(proton_client.os, "stat", stat), \
+                mock.patch.object(proton_client.os, "readlink", readlink):
+            for theirs, in_view in (("net:[4026532755]", True), ("net:[4026531992]", False)):
+                with self.subTest(session=theirs):
+                    link = os.path.join(session, "ns", "net")
+                    if os.path.lexists(link):
+                        os.unlink(link)
+                    os.symlink(theirs, link)
+                    self.assertEqual(proton_client._host_network_in_view(), in_view)
+                    self.assertEqual(proton_client._tunnel_device_up(), not in_view)
+            # ... but only from the host's own process namespace.
+            os.unlink(self.pid_ns)
+            os.symlink("pid:[4026532756]", self.pid_ns)
+            os.unlink(os.path.join(session, "ns", "net"))
+            os.symlink("net:[4026532755]", os.path.join(session, "ns", "net"))
+            self.assertFalse(proton_client._host_network_in_view())
+        os.unlink(self.pid_ns)
+        os.symlink("pid:[4026531836]", self.pid_ns)
+        shutil.rmtree(session)
+        shutil.rmtree(os.path.join(self.proc, "1400"))
+        self.assertFalse(proton_client._host_network_in_view())  # nobody's to compare with
+        os.unlink(self.net_ns)
+        self.assertTrue(proton_client._tunnel_device_up())  # unreadable
+        os.symlink("net:[4026531833]", self.net_ns)
+        # No sysfs, or an unreadable one: the devices may be there.
+        shutil.rmtree(self.sys_net)
+        self.assertTrue(proton_client._tunnel_device_up())
+        self.assertTrue(proton_client._protections_in_place())
+        os.makedirs(self.sys_net)
+
+    def test_with_no_record_to_go_by_a_takeover_cannot_be_ruled_out(self):
+        protections = proton_client._SharedProtections()  # no record handle (another library version)
+        connection = SimpleNamespace(_unique_id="aaaaaaaa-0000-0000-0000-000000000000")
+        self.assertFalse(asyncio.run(protections.superseded(connection, ending=True)))
+        self.app_starts()
+        self.assertTrue(asyncio.run(protections.superseded(connection, ending=True)))
 
     def test_a_save_reads_the_shared_settings_afresh(self):
         # Proton keeps the settings it first read for the life of the process; the
@@ -1355,7 +1466,7 @@ class SignOutTests(unittest.TestCase):
         # The plugin's connect fails after Proton removed its profile (its id
         # cleared): Error saves a record naming no connection. Its clean-up runs,
         # and so does the start after a shell restart.
-        real = self.real_connector()
+        real = self.real_connector(kill_switch=1)
         connection = real.Connection()
         note_owned(connection._unique_id)
         real.protections.note(connection)
@@ -1368,7 +1479,7 @@ class SignOutTests(unittest.TestCase):
             self.assertIsNone(json.load(fh)["connection_id"])
         open(os.path.join(self.sys_net, "pvpnksintrf0"), "w").close()
         self.assertFalse(real.protections.left_by_other_client())
-        restarted = self.real_connector()
+        restarted = self.real_connector(kill_switch=1)
         self.assertIn("kill switch off", restarted.log)
 
     def test_an_ownerless_record_written_by_another_client_after_the_plugins_is_not_claimed(self):
@@ -5039,6 +5150,35 @@ class SignOutTests(unittest.TestCase):
         self.assertEqual(proton_client._stand_down_error().code, "other_client")
         self.app_tunnel_device_up()  # its tunnel is up: nothing is blocked, nothing to report
         self.assertEqual(proton_client._stand_down_error(guard).code, "already_connected")
+
+    def test_connect_at_login_stands_down_for_protections_that_appear_before_its_own(self):
+        # Another Linux user's client turns the host-wide kill switch on after connect
+        # at login checked, before Proton turned this connection's own on: every
+        # later step leaves it alone. Once its own is on, what is in place may be
+        # its own, so its own steps go ahead.
+        log = []
+        unverified = [False]
+        guard = proton_client._LoginTunnelGuard(None)
+        guard.unverified = lambda: unverified[0]
+        self.assertFalse(guard.check())
+        unverified[0] = True
+        self.assertTrue(guard.check())
+        ks = proton_client._GuardedKillSwitch(FakeKillSwitch(log), guard)
+        asyncio.run(ks.enable())
+        self.assertEqual(log, [])  # stood down, and stays so
+        guard = proton_client._LoginTunnelGuard(None)
+        guard.unverified = lambda: unverified[0]
+        unverified[0] = False
+        ks = proton_client._GuardedKillSwitch(FakeKillSwitch(log), guard)
+        asyncio.run(ks.enable())
+        self.assertTrue(guard.own_protections)
+        unverified[0] = True  # its own kill switch, with no record yet
+        self.assertFalse(guard.check())
+        asyncio.run(ks.disable())
+        self.assertEqual(log[-1:], ["kill switch off"])
+        # The plugin wires the check to its record of whose protections are in place.
+        source = inspect.getsource(ProtonClient)
+        self.assertIn('guard.unverified = lambda: shared._protections_owner() in ("client", "unknown")', source)
 
     def test_a_tear_down_leaves_a_kill_switch_another_client_may_have_turned_on(self):
         # The app starts during Proton's reachability check and turns the shared kill

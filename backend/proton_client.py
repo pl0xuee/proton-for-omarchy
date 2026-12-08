@@ -141,6 +141,8 @@ PROC_SELF_NET_NS = "/proc/self/ns/net"
 HOST_NET_NAMESPACE = f"net:[{0xEFFFFFF9}]"
 NM_BUS_NAME = "org.freedesktop.NetworkManager"
 NM_DEVICE_INTERFACE = "org.freedesktop.NetworkManager.Device"
+NM_ACTIVE_INTERFACE = "org.freedesktop.NetworkManager.Connection.Active"
+NM_DEVICE_TYPE_WIREGUARD = 29
 NM_ANSWER_MS = 2000
 
 
@@ -166,27 +168,66 @@ def _interface_names() -> list[str] | None:
         return None
 
 
-def _nm_device_names() -> list[str] | None:
-    """The devices NetworkManager has, which is where Proton puts its tunnel and
-    protections, asked over the system bus (read-only). None when it cannot be
-    asked or does not answer in time."""
+def _nm_managed_objects() -> dict | None:
+    """NetworkManager's managed D-Bus objects (read-only), or None when it
+    cannot be asked or does not answer in time."""
     try:
         from gi.repository import Gio, GLib  # noqa: PLC0415 - Proton's library needs it too
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         reply = bus.call_sync(NM_BUS_NAME, "/org/freedesktop", "org.freedesktop.DBus.ObjectManager",
                               "GetManagedObjects", None, GLib.VariantType("(a{oa{sa{sv}}})"),
                               Gio.DBusCallFlags.NO_AUTO_START, NM_ANSWER_MS, None)
-        names = []
-        for interfaces in reply.unpack()[0].values():
-            device = interfaces.get(NM_DEVICE_INTERFACE)
-            if device is not None:
-                name = device.get("Interface")
-                if not isinstance(name, str):
-                    return None  # a device whose name cannot be read: the list is incomplete
-                names.append(name)
-        return names
+        objs = reply.unpack()[0]
+        return objs if isinstance(objs, dict) else None
     except Exception:  # noqa: BLE001 - no bus, no NetworkManager, no answer
         return None
+
+
+def _nm_device_names() -> list[str] | None:
+    """The devices NetworkManager has, which is where Proton puts its tunnel and
+    protections, asked over the system bus (read-only). None when it cannot be
+    asked or does not answer in time."""
+    objs = _nm_managed_objects()
+    if objs is None:
+        return None
+    names = []
+    for interfaces in objs.values():
+        device = interfaces.get(NM_DEVICE_INTERFACE)
+        if device is not None:
+            name = device.get("Interface")
+            if not isinstance(name, str):
+                return None  # a device whose name cannot be read: the list is incomplete
+            names.append(name)
+    return names
+
+
+def _nm_tunnel_is_own(own_uuid: str, allow_unactivated_wireguard: bool = False) -> bool:
+    """Whether NetworkManager's proton0 device belongs to this connection's own
+    profile. WireGuard profiles cause NetworkManager to create and auto-activate
+    proton0 during setup(), before start_connection_async() is called."""
+    if not own_uuid:
+        return False
+    objs = _nm_managed_objects()
+    if objs is None:
+        return False
+    found = None
+    for interfaces in objs.values():
+        device = interfaces.get(NM_DEVICE_INTERFACE)
+        if device is not None and device.get("Interface") == TUNNEL_DEVICE:
+            if found is not None:
+                return False
+            found = device
+    if found is None:
+        return False  # proton0 exists outside NetworkManager
+    active_path = found.get("ActiveConnection")
+    if isinstance(active_path, str) and active_path and active_path != "/":
+        active_obj = objs.get(active_path)
+        active = active_obj.get(NM_ACTIVE_INTERFACE) if isinstance(active_obj, dict) else None
+        return isinstance(active, dict) and active.get("Uuid") == own_uuid
+    if allow_unactivated_wireguard and active_path == "/" \
+            and found.get("DeviceType") == NM_DEVICE_TYPE_WIREGUARD:
+        return True
+    return False
 
 
 def _net_devices() -> list[str] | None:
@@ -429,7 +470,7 @@ def _protections_unexplained(kill_switch_setting) -> bool:
 
 
 def _stand_down_error(guard: "_LoginTunnelGuard | None" = None) -> ProtocolError:
-    if _tunnel_device_up():
+    if guard._other_tunnel_up() if guard is not None else _tunnel_device_up():
         return ProtocolError("already_connected", "A VPN connection is already up")
     if guard is not None and guard.kill_switch_on:
         # Proton turned the kill switch on for this connection before the other
@@ -1143,9 +1184,26 @@ class _LoginTunnelGuard:
         self.own_protections = False  # ... at least once: what is in place may be its own from then on
         self.unverified: Callable[[], bool] | None = None  # protections in place nobody can be shown to own
         self._activation = None  # NetworkManager's answer to this connection's activation
+        self._setup_future = None
+        self._setup_uuid = ""
+        self._setup_creates_device = False
         self._answer_deadline: float | None = None
         self._context = getattr(states_module, "StateContext", None)
         self._undo: list[Callable[[], None]] = []
+
+    def _setup_failed(self) -> bool:
+        future = self._setup_future
+        return future is not None and future.done() and (future.cancelled() or future.exception() is not None)
+
+    def _other_tunnel_up(self) -> bool:
+        names = _net_devices()
+        if names is None:
+            return True
+        if TUNNEL_DEVICE not in names:
+            return False
+        if self._setup_uuid and not self._setup_failed():
+            return not _nm_tunnel_is_own(self._setup_uuid, self._setup_creates_device)
+        return True
 
     def check(self) -> bool:
         """True once another client (its tunnel, or the client running) was seen
@@ -1157,8 +1215,8 @@ class _LoginTunnelGuard:
         if self._activation is not None:
             return False  # NetworkManager is still answering: proton0 may be this connection's
         if self.tunnel_only:
-            self.tripped = _tunnel_device_up()
-        elif _another_client_active():
+            self.tripped = self._other_tunnel_up()
+        elif self._other_tunnel_up() or _other_client_running():
             self.tripped = True
         elif not self.own_protections and self.unverified is not None and self.unverified():
             # Protections that appeared since connect at login checked (another
@@ -1201,6 +1259,8 @@ class _LoginTunnelGuard:
             self._activation = None
             if not future.cancelled() and future.exception() is None:
                 self.activated = True
+            else:
+                self._setup_creates_device = False
         return self.activated
 
     def done_with_connector(self) -> bool:
@@ -1262,6 +1322,31 @@ class _LoginTunnelGuard:
         """Hooks the connection Proton just built: by now the connector has
         picked its kill switch for this connection, which is wrapped too."""
         guard = self
+        notify = getattr(connection, "_notify_subscribers", None)
+        if callable(notify):
+            def _sanitized_notify(event, *args, **kwargs):
+                # Proton's LinuxNetworkManager.start() passes NM.VpnConnectionStateReason.NONE.real
+                # (int 1) as EventContext.error on TunnelSetupFailed, which crashes Event.check_for_errors()
+                # with TypeError instead of transitioning the state machine to Error.
+                ctx = getattr(event, "context", None)
+                err = getattr(ctx, "error", None)
+                if err is not None and not isinstance(err, BaseException):
+                    if getattr(ctx, "reason", None) is None:
+                        ctx.reason = err
+                    ctx.error = None
+                return notify(event, *args, **kwargs)
+            connection._notify_subscribers = _sanitized_notify
+        setup = getattr(connection, "setup", None)
+        if callable(setup):
+            def guarded_setup(*args, **kwargs):
+                if guard.check():
+                    return _refused_activation("Another Proton VPN tunnel is already up")
+                future = setup(*args, **kwargs)
+                guard._setup_future = future
+                guard._setup_uuid = _connection_id(connection)
+                guard._setup_creates_device = getattr(connection, "protocol", "") == "wireguard"
+                return future
+            connection.setup = guarded_setup
         start = getattr(connection, "start_connection_async", None)
         if callable(start):
             def start_connection_async(nm_connection, *args, **kwargs):

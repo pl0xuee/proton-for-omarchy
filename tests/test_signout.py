@@ -619,6 +619,171 @@ class SignOutTests(unittest.TestCase):
         self.assertEqual(result, {"server": "CH#1"})
         self.assertIn("activated on proton0", log)
 
+    def test_wireguard_setup_creating_own_proton0_still_connects(self):
+        # NetworkManager creates proton0 (and auto-activates it) as soon as
+        # Wireguard.setup() calls add_connection_async(), before Proton calls
+        # start_connection_async(): the guard must recognise our own proton0
+        # instead of refusing it as another client's tunnel.
+        import concurrent.futures
+        from unittest import mock
+
+        dev_iface = proton_client.NM_DEVICE_INTERFACE
+        act_iface = proton_client.NM_ACTIVE_INTERFACE
+        wg_type = proton_client.NM_DEVICE_TYPE_WIREGUARD
+
+        for panel in (True, False):
+            for nm_state in ("auto_activated", "unactivated_device"):
+                with self.subTest(panel=panel, nm_state=nm_state):
+                    nm_objects = {}
+                    log = []
+
+                    class FakeWireguardConnection(FakeConnection):
+                        protocol = "wireguard"
+
+                        def __init__(self, server, log, during_setup):
+                            super().__init__(server, log, during_setup)
+                            self._unique_id = ""
+
+                        def setup(self):
+                            self._unique_id = "wg-own-uuid"
+                            log.append("profile added")
+                            open(os.path.join(SYS_NET_FOR_TESTS[0], "proton0"), "w").close()
+                            if nm_state == "auto_activated":
+                                act_path = "/org/freedesktop/NetworkManager/ActiveConnection/9"
+                                nm_objects["/dev/proton0"] = {
+                                    dev_iface: {"Interface": "proton0", "DeviceType": wg_type,
+                                                "ActiveConnection": act_path},
+                                }
+                                nm_objects[act_path] = {act_iface: {"Uuid": "wg-own-uuid"}}
+                            else:
+                                nm_objects["/dev/proton0"] = {
+                                    dev_iface: {"Interface": "proton0", "DeviceType": wg_type,
+                                                "ActiveConnection": "/"},
+                                }
+                            f = concurrent.futures.Future()
+                            f.set_result("nm-profile")
+                            return f
+
+                        async def start(self):
+                            await self.during_setup("reachability")
+                            f_setup = self.setup()
+                            try:
+                                conn = await asyncio.get_running_loop().run_in_executor(None, f_setup.result)
+                            except Exception:  # noqa: BLE001
+                                return False
+                            f_act = self.start_connection_async(conn)
+                            try:
+                                await asyncio.get_running_loop().run_in_executor(None, f_act.result)
+                            except Exception:  # noqa: BLE001
+                                await self.remove_connection(conn)
+                                return False
+                            return True
+
+                    with mock.patch.object(proton_client, "_nm_managed_objects", lambda: nm_objects), \
+                         mock.patch.object(sys.modules[__name__], "FakeConnection", FakeWireguardConnection):
+                        result, run_log, connector = self.connect_at_login_with(None, panel=panel)
+                    self.assertEqual(result, {"server": "CH#1"})
+                    self.assertIn("activated on proton0", run_log)
+                    self.assertEqual(connector.state, 2)
+                    p0 = os.path.join(self.sys_net, "proton0")
+                    if os.path.exists(p0):
+                        os.unlink(p0)
+
+    def test_wireguard_setup_still_stands_down_for_another_clients_tunnel(self):
+        # If another client's proton0 appears before setup(), setup() refuses before
+        # adding the WireGuard profile; if another UUID owns proton0 at activation,
+        # start_connection_async() still refuses.
+        import concurrent.futures
+        from unittest import mock
+
+        dev_iface = proton_client.NM_DEVICE_INTERFACE
+        act_iface = proton_client.NM_ACTIVE_INTERFACE
+        wg_type = proton_client.NM_DEVICE_TYPE_WIREGUARD
+
+        for mode in ("before_setup", "other_uuid_during_setup"):
+            with self.subTest(mode=mode):
+                nm_objects = {}
+                setup_ran = []
+
+                class FakeWireguardConnection(FakeConnection):
+                    protocol = "wireguard"
+
+                    def __init__(self, server, log, during_setup):
+                        super().__init__(server, log, during_setup)
+                        self._unique_id = ""
+
+                    def setup(self):
+                        setup_ran.append(True)
+                        self._unique_id = "wg-own-uuid"
+                        self.log.append("profile added")
+                        if mode == "other_uuid_during_setup":
+                            open(os.path.join(SYS_NET_FOR_TESTS[0], "proton0"), "w").close()
+                            act_path = "/org/freedesktop/NetworkManager/ActiveConnection/99"
+                            nm_objects["/dev/proton0"] = {
+                                dev_iface: {"Interface": "proton0", "DeviceType": wg_type,
+                                            "ActiveConnection": act_path},
+                            }
+                            nm_objects[act_path] = {act_iface: {"Uuid": "someone-elses-uuid"}}
+                        f = concurrent.futures.Future()
+                        f.set_result("nm-profile")
+                        return f
+
+                    async def start(self):
+                        await self.during_setup("reachability")
+                        f_setup = self.setup()
+                        try:
+                            conn = await asyncio.get_running_loop().run_in_executor(None, f_setup.result)
+                        except Exception:  # noqa: BLE001
+                            return False
+                        f_act = self.start_connection_async(conn)
+                        try:
+                            await asyncio.get_running_loop().run_in_executor(None, f_act.result)
+                        except Exception:  # noqa: BLE001
+                            await self.remove_connection(conn)
+                            return False
+                        return True
+
+                with mock.patch.object(proton_client, "_nm_managed_objects", lambda: nm_objects), \
+                     mock.patch.object(sys.modules[__name__], "FakeConnection", FakeWireguardConnection):
+                    result, run_log, connector = self.connect_at_login_with(
+                        "reachability" if mode == "before_setup" else None, panel=True)
+                self.assertIsInstance(result, ProtocolError)
+                self.assertEqual(result.code, "already_connected")
+                self.assertNotIn("activated on proton0", run_log)
+                if mode == "before_setup":
+                    self.assertEqual(setup_ran, [])
+                else:
+                    self.assertIn("profile removed", run_log)
+                self.assertEqual(connector.state, 0)
+                p0 = os.path.join(self.sys_net, "proton0")
+                if os.path.exists(p0):
+                    os.unlink(p0)
+
+    def test_non_exception_tunnel_setup_error_is_sanitized(self):
+        # Proton's LinuxNetworkManager.start() passes NM.VpnConnectionStateReason.NONE.real
+        # (int 1) as EventContext.error on TunnelSetupFailed; sanitizing it prevents
+        # Event.check_for_errors() from crashing with TypeError and stalling connect().
+        seen = []
+
+        class Conn:
+            def _notify_subscribers(self, event):
+                seen.append(event)
+
+        conn = Conn()
+        guard = proton_client._LoginTunnelGuard(None)
+        guard._watch(conn)
+
+        bad_ctx = SimpleNamespace(error=1, reason=None)
+        conn._notify_subscribers(SimpleNamespace(context=bad_ctx))
+        self.assertIsNone(seen[-1].context.error)
+        self.assertEqual(seen[-1].context.reason, 1)
+
+        real_err = RuntimeError("boom")
+        good_ctx = SimpleNamespace(error=real_err, reason=None)
+        conn._notify_subscribers(SimpleNamespace(context=good_ctx))
+        self.assertIs(seen[-1].context.error, real_err)
+        self.assertIsNone(seen[-1].context.reason)
+
     def test_connect_at_login_never_turns_the_kill_switch_on_over_another_tunnel(self):
         result, log, connector = self.connect_at_login_with("settings")
         self.assertIsInstance(result, ProtocolError)

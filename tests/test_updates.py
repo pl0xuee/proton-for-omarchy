@@ -96,6 +96,12 @@ class DismissStorageTests(unittest.TestCase):
         self.assertIn("check_update", protocol.COMMANDS)
         self.assertIn("dismiss_update", protocol.COMMANDS)
 
+    def test_update_button_skips_interactive_diff_pager(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "Service.qml"), encoding="utf-8") as fh:
+            self.assertIn("omarchy plugin update pl0xuee.proton-for-omarchy --yes && omarchy-restart-shell",
+                          fh.read())
+
 
 if __name__ == "__main__":
     unittest.main()

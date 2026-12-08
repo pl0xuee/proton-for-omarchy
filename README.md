@@ -35,7 +35,7 @@ scripts/install-local.sh --no-enable
 omarchy plugin update pl0xuee.proton-for-omarchy && omarchy-restart-shell
 ```
 
-The restart loads the new panel files. When a new release is out, the Home tab shows **Proton for Omarchy x.y.z is available**. Its **Update** button runs the command above in a terminal, which shows the changes and asks before applying them. If you installed from a checkout with `scripts/install-local.sh`, run that script again instead. You can turn the check off with `checkForUpdates`, or under Settings.
+The restart loads the new panel files. When a new release is out, the Home tab shows **Proton for Omarchy x.y.z is available**. Its **Update** button runs the update in a terminal with `--yes` and restarts the shell. If you installed from a checkout with `scripts/install-local.sh`, run that script again instead. You can turn the check off with `checkForUpdates`, or under Settings.
 
 ## Remove
 

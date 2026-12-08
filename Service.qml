@@ -759,15 +759,17 @@ Item {
     request("dismiss_update", { version: version })
   }
 
-  // Opens a terminal that shows the diff, asks, updates, then restarts the
-  // shell so the new panel files load. Only constant strings reach bash.
+  // Opens a terminal that updates the plugin, then restarts the shell so the
+  // new panel files load. `--yes` skips `omarchy plugin update`'s interactive
+  // `git diff` pager, which otherwise blocks in `less` when `delta` is absent.
+  // Only constant strings reach bash.
   function runUpdate() {
     if (!update.gitInstall) {
       copyText("scripts/install-local.sh", strings.t("update.localCommand", "Update command"))
       return
     }
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
-                             "omarchy plugin update pl0xuee.proton-for-omarchy && omarchy-restart-shell"])
+                             "omarchy plugin update pl0xuee.proton-for-omarchy --yes && omarchy-restart-shell"])
   }
 
   // First check a minute after start (keeps login quiet), then twice a day.
